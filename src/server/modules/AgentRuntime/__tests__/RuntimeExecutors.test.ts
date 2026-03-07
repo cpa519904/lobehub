@@ -1930,13 +1930,76 @@ describe('RuntimeExecutors', () => {
         type: 'call_llm' as const,
       };
 
-      await expect(executors.call_llm!(instruction, state)).rejects.toThrow(/LLM stream error/);
+      await expect(executors.call_llm!(instruction, state)).rejects.toMatchObject({
+        body: { message: 'rate limit exceeded' },
+        message: 'rate limit exceeded',
+        type: 'ProviderBizError',
+      });
 
       // Error event should be published to stream manager
       expect(mockStreamManager.publishStreamEvent).toHaveBeenCalledWith(
         'op-123',
         expect.objectContaining({
           type: 'error',
+        }),
+      );
+    });
+
+    it('should preserve type-only ChatMessageError payload for llm_execution events', async () => {
+      const { consumeStreamUntilDone: realConsume } =
+        await import('../../../../../packages/model-runtime/src/utils/consumeStream');
+      const { createCallbacksTransformer } =
+        await import('../../../../../packages/model-runtime/src/core/streams/protocol');
+
+      vi.mocked(consumeStreamUntilDone).mockImplementation(realConsume);
+
+      const errorPayload = {
+        body: { message: 'chunk parse failed' },
+        type: 'StreamChunkError',
+      };
+
+      const mockChat = vi.fn().mockImplementation(async (_payload: any, options: any) => {
+        const callbacks = options?.callback;
+        const sseLines = ['event: error\n', `data: ${JSON.stringify(errorPayload)}\n\n`];
+        const source = new ReadableStream<string>({
+          start(controller) {
+            for (const line of sseLines) controller.enqueue(line);
+            controller.close();
+          },
+        });
+        return new Response(source.pipeThrough(createCallbacksTransformer(callbacks)));
+      });
+      vi.mocked(initModelRuntimeFromDB).mockResolvedValue({ chat: mockChat } as any);
+
+      const executors = createRuntimeExecutors(ctx);
+      const state = createMockState();
+      const instruction = {
+        payload: {
+          messages: [{ content: 'Hello', role: 'user' }],
+          model: 'gpt-4',
+          parentMessageId: 'parent-msg-123',
+          provider: 'openai',
+          tools: [],
+        },
+        type: 'call_llm' as const,
+      };
+
+      await expect(executors.call_llm!(instruction, state)).rejects.toEqual(errorPayload);
+
+      expect(mockStreamManager.publishStreamEvent).toHaveBeenCalledWith(
+        'op-123',
+        expect.objectContaining({
+          type: 'error',
+          data: expect.objectContaining({
+            error: expect.objectContaining({
+              body: expect.objectContaining({ message: 'chunk parse failed' }),
+              message: 'chunk parse failed',
+              type: 'StreamChunkError',
+            }),
+            errorType: 'StreamChunkError',
+            message: 'chunk parse failed',
+            phase: 'llm_execution',
+          }),
         }),
       );
     });
@@ -1968,7 +2031,13 @@ describe('RuntimeExecutors', () => {
         expect.objectContaining({
           type: 'error',
           data: expect.objectContaining({
-            error: '401 Unauthorized',
+            error: expect.objectContaining({
+              body: expect.objectContaining({ name: 'Error' }),
+              message: '401 Unauthorized',
+              type: 500,
+            }),
+            errorType: 500,
+            message: '401 Unauthorized',
             phase: 'llm_execution',
           }),
         }),
