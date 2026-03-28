@@ -31,6 +31,11 @@ services:
       - 'REDIS_URL=redis://redis:6379'
       - 'REDIS_PREFIX=lobechat'
       - 'REDIS_TLS=0'
+      - 'AGENT_RUNTIME_MODE=queue'  
+      - 'QSTASH_URL=http://qstash:8080'
+      - 'QSTASH_TOKEN=${QSTASH_TOKEN}'
+      - 'QSTASH_CURRENT_SIGNING_KEY=${QSTASH_CURRENT_SIGNING_KEY}'
+      - 'QSTASH_NEXT_SIGNING_KEY=${QSTASH_NEXT_SIGNING_KEY}'
     env_file:
       - .env
     restart: always
@@ -127,6 +132,20 @@ services:
       - './searxng-settings.yml:/etc/searxng/settings.yml'
     environment:
       - 'SEARXNG_SETTINGS_FILE=/etc/searxng/settings.yml'
+    restart: always
+    networks:
+      - lobe-network
+    env_file:
+      - .env
+
+  qstash:
+    image: public.ecr.aws/upstash/qstash:latest
+    container_name: lobe-qstash
+    environment:
+      - QSTASH_CURRENT_SIGNING_KEY=${QSTASH_CURRENT_SIGNING_KEY}
+      - QSTASH_NEXT_SIGNING_KEY=${QSTASH_NEXT_SIGNING_KEY}
+      - QSTASH_TOKEN=${QSTASH_TOKEN}
+    command: qstash dev
     restart: always
     networks:
       - lobe-network
