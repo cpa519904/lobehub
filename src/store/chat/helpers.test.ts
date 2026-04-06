@@ -271,11 +271,14 @@ describe('chatHelpers', () => {
     describe('compare', () => {
       it('extracts content from columns array', () => {
         const message = {
+          id: '1',
           role: 'compare',
           content: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
           columns: [
-            [{ id: '1', role: 'assistant', content: 'Column A' }],
-            [{ id: '2', role: 'assistant', content: 'Column B' }],
+            [{ id: '2', role: 'assistant', content: 'Column A' }],
+            [{ id: '3', role: 'assistant', content: 'Column B' }],
           ],
         } as UIChatMessage;
         expect(chatHelpers.extractMessageContent(message)).toBe('Column AColumn B');
@@ -283,11 +286,14 @@ describe('chatHelpers', () => {
 
       it('handles compareGroup role for compatibility', () => {
         const message = {
+          id: '1',
           role: 'compareGroup',
           content: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
           columns: [
-            [{ id: '1', role: 'assistant', content: 'Response A' }],
-            [{ id: '2', role: 'assistant', content: 'Response B' }],
+            [{ id: '2', role: 'assistant', content: 'Response A' }],
+            [{ id: '3', role: 'assistant', content: 'Response B' }],
           ],
         } as UIChatMessage;
         expect(chatHelpers.extractMessageContent(message)).toBe('Response AResponse B');
