@@ -103,7 +103,7 @@ const portalAIChatsWithHistoryConfig = (s: ChatStoreState) => {
  */
 const portalDisplayChatsString = (s: ChatStoreState) => {
   const messages = portalAIChats(s);
-  return messages.map((m) => m.content).join('');
+  return messages.map(chatHelpers.extractMessageContent).join('');
 };
 
 export const threadSelectors = {

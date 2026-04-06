@@ -120,10 +120,11 @@ const mainAIChatsWithHistoryConfig = (s: ChatStoreState): UIChatMessage[] => {
 
 /**
  * Concatenated message string from AI chats with history config
+ * Uses extractMessageContent to handle virtual message types
  */
 const mainAIChatsMessageString = (s: ChatStoreState): string => {
   const chats = mainAIChatsWithHistoryConfig(s);
-  return chats.map((m) => m.content).join('');
+  return chats.map(chatHelpers.extractMessageContent).join('');
 };
 
 /**

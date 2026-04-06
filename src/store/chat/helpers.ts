@@ -47,7 +47,95 @@ const getSlicedMessages = (
   return messages.slice(-messagesCount);
 };
 
+/**
+ * Extract content string from a UIChatMessage, handling virtual message types
+ * Recursively processes nested structures (children, tasks, members, columns)
+ */
+export const extractMessageContent = (message: UIChatMessage): string => {
+  const role = message.role;
+
+  // Standard messages: use content directly
+  if (
+    role === 'user' ||
+    role === 'assistant' ||
+    role === 'system' ||
+    role === 'tool' ||
+    role === 'task'
+  ) {
+    let content = message.content || '';
+    // Include reasoning content for accurate token estimation
+    if (message.reasoning?.content) {
+      content += message.reasoning.content;
+    }
+    return content;
+  }
+
+  // assistantGroup / supervisor: extract from children array
+  if (role === 'assistantGroup' || role === 'supervisor') {
+    if (message.children?.length) {
+      return message.children
+        .map((block) => {
+          let blockContent = block.content || '';
+          // Include reasoning content
+          if (block.reasoning?.content) {
+            blockContent += block.reasoning.content;
+          }
+          // Include tool results (part of conversation context)
+          if (block.tools?.length) {
+            block.tools.forEach((tool) => {
+              if (tool.result?.content) {
+                blockContent += tool.result.content;
+              }
+            });
+          }
+          return blockContent;
+        })
+        .join('');
+    }
+    return message.content || '';
+  }
+
+  // tasks / groupTasks: extract from tasks array (recursive)
+  if (role === 'tasks' || role === 'groupTasks') {
+    if (message.tasks?.length) {
+      return message.tasks.map(extractMessageContent).join('');
+    }
+    return '';
+  }
+
+  // agentCouncil: extract from members array (recursive)
+  if (role === 'agentCouncil') {
+    if (message.members?.length) {
+      return message.members.map(extractMessageContent).join('');
+    }
+    return '';
+  }
+
+  // compare / compareGroup: extract from columns array (recursive)
+  // Note: FlatListBuilder outputs 'compare', but type defines 'compareGroup'
+  if (role === 'compare' || role === 'compareGroup') {
+    const columns = (message as any).columns as UIChatMessage[][] | undefined;
+    if (columns?.length) {
+      return columns.flat().map(extractMessageContent).join('');
+    }
+    return '';
+  }
+
+  // compressedGroup: content (summary) + compressedMessages (recursive)
+  if (role === 'compressedGroup') {
+    let content = message.content || '';
+    if (message.compressedMessages?.length) {
+      content += message.compressedMessages.map(extractMessageContent).join('');
+    }
+    return content;
+  }
+
+  // Fallback for unknown types
+  return message.content || '';
+};
+
 export const chatHelpers = {
+  extractMessageContent,
   getMessageById,
   getMessagesTokenCount,
   getSlicedMessages,

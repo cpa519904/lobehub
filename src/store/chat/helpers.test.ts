@@ -113,4 +113,174 @@ describe('chatHelpers', () => {
       expect(slicedMessages).toEqual([]);
     });
   });
+
+  describe('extractMessageContent', () => {
+    describe('standard messages', () => {
+      it('extracts content from user message', () => {
+        const message = { role: 'user', content: 'Hello' } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Hello');
+      });
+
+      it('extracts content from assistant message with reasoning', () => {
+        const message = {
+          role: 'assistant',
+          content: 'Response',
+          reasoning: { content: 'Thinking...' },
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('ResponseThinking...');
+      });
+
+      it('returns empty string for message without content', () => {
+        const message = { role: 'user' } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('');
+      });
+    });
+
+    describe('assistantGroup', () => {
+      it('extracts content from children array', () => {
+        const message = {
+          role: 'assistantGroup',
+          content: '',
+          children: [
+            { id: '1', content: 'First response' },
+            { id: '2', content: 'Second response' },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('First responseSecond response');
+      });
+
+      it('includes tool results from children', () => {
+        const message = {
+          role: 'assistantGroup',
+          content: '',
+          children: [
+            {
+              id: '1',
+              content: 'Response',
+              tools: [{ result: { content: 'Tool result' } }],
+            },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('ResponseTool result');
+      });
+
+      it('includes reasoning content from children', () => {
+        const message = {
+          role: 'assistantGroup',
+          content: '',
+          children: [
+            {
+              id: '1',
+              content: 'Response',
+              reasoning: { content: 'Thought process' },
+            },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('ResponseThought process');
+      });
+    });
+
+    describe('supervisor', () => {
+      it('extracts content from children array', () => {
+        const message = {
+          role: 'supervisor',
+          content: '',
+          children: [{ id: '1', content: 'Supervisor response' }],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Supervisor response');
+      });
+    });
+
+    describe('tasks', () => {
+      it('extracts content from tasks array recursively', () => {
+        const message = {
+          role: 'tasks',
+          content: '',
+          tasks: [
+            { id: '1', role: 'task', content: 'Task 1 result' },
+            { id: '2', role: 'task', content: 'Task 2 result' },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Task 1 resultTask 2 result');
+      });
+    });
+
+    describe('agentCouncil', () => {
+      it('extracts content from members array recursively', () => {
+        const message = {
+          role: 'agentCouncil',
+          content: '',
+          members: [
+            { id: '1', role: 'assistant', content: 'Agent A says' },
+            { id: '2', role: 'assistant', content: 'Agent B says' },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Agent A saysAgent B says');
+      });
+
+      it('handles nested assistantGroup in members', () => {
+        const message = {
+          role: 'agentCouncil',
+          content: '',
+          members: [
+            {
+              id: '1',
+              role: 'assistantGroup',
+              content: '',
+              children: [{ id: '2', content: 'Nested content' }],
+            },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Nested content');
+      });
+    });
+
+    describe('compare', () => {
+      it('extracts content from columns array', () => {
+        const message = {
+          role: 'compare',
+          content: '',
+          columns: [
+            [{ id: '1', role: 'assistant', content: 'Column A' }],
+            [{ id: '2', role: 'assistant', content: 'Column B' }],
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Column AColumn B');
+      });
+
+      it('handles compareGroup role for compatibility', () => {
+        const message = {
+          role: 'compareGroup',
+          content: '',
+          columns: [
+            [{ id: '1', role: 'assistant', content: 'Response A' }],
+            [{ id: '2', role: 'assistant', content: 'Response B' }],
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Response AResponse B');
+      });
+    });
+
+    describe('compressedGroup', () => {
+      it('extracts summary from content', () => {
+        const message = {
+          role: 'compressedGroup',
+          content: 'Summary of conversation',
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Summary of conversation');
+      });
+
+      it('includes compressedMessages content', () => {
+        const message = {
+          role: 'compressedGroup',
+          content: 'Summary: ',
+          compressedMessages: [
+            { id: '1', role: 'user', content: 'Question' },
+            { id: '2', role: 'assistant', content: 'Answer' },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe('Summary: QuestionAnswer');
+      });
+    });
+  });
 });
