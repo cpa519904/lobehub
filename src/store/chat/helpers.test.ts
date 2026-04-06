@@ -130,6 +130,32 @@ describe('chatHelpers', () => {
         expect(chatHelpers.extractMessageContent(message)).toBe('ResponseThinking...');
       });
 
+      it('includes RAG query content', () => {
+        const message = {
+          role: 'user',
+          content: 'Question',
+          ragQuery: 'search query',
+          ragRawQuery: 'raw search query',
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe(
+          'Questionsearch queryraw search query',
+        );
+      });
+
+      it('includes search/grounding content', () => {
+        const message = {
+          role: 'assistant',
+          content: 'Response',
+          search: {
+            searchQueries: ['query1', 'query2'],
+            citations: [{ title: 'Source A' }, { title: 'Source B' }],
+          },
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe(
+          'Responsequery1query2Source ASource B',
+        );
+      });
+
       it('returns empty string for message without content', () => {
         const message = { role: 'user' } as UIChatMessage;
         expect(chatHelpers.extractMessageContent(message)).toBe('');
@@ -157,11 +183,18 @@ describe('chatHelpers', () => {
             {
               id: '1',
               content: 'Response',
-              tools: [{ result: { content: 'Tool result' } }],
+              tools: [
+                {
+                  arguments: '{"city":"San Francisco"}',
+                  result: { content: 'Tool result' },
+                },
+              ],
             },
           ],
         } as UIChatMessage;
-        expect(chatHelpers.extractMessageContent(message)).toBe('ResponseTool result');
+        expect(chatHelpers.extractMessageContent(message)).toBe(
+          'Response{"city":"San Francisco"}Tool result',
+        );
       });
 
       it('includes reasoning content from children', () => {
@@ -280,6 +313,20 @@ describe('chatHelpers', () => {
           ],
         } as UIChatMessage;
         expect(chatHelpers.extractMessageContent(message)).toBe('Summary: QuestionAnswer');
+      });
+
+      it('includes pinnedMessages content', () => {
+        const message = {
+          role: 'compressedGroup',
+          content: 'Summary',
+          pinnedMessages: [
+            { id: '1', role: 'assistant', content: 'Important message' },
+            { id: '2', role: 'user', content: 'Follow-up' },
+          ],
+        } as UIChatMessage;
+        expect(chatHelpers.extractMessageContent(message)).toBe(
+          'SummaryImportant messageFollow-up',
+        );
       });
     });
   });

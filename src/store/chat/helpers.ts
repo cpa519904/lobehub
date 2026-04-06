@@ -67,6 +67,22 @@ export const extractMessageContent = (message: UIChatMessage): string => {
     if (message.reasoning?.content) {
       content += message.reasoning.content;
     }
+    // Include RAG query content
+    if (message.ragQuery) {
+      content += message.ragQuery;
+    }
+    if (message.ragRawQuery) {
+      content += message.ragRawQuery;
+    }
+    // Include search/grounding content
+    if (message.search) {
+      if (message.search.searchQueries?.length) {
+        content += message.search.searchQueries.join('');
+      }
+      if (message.search.citations?.length) {
+        content += message.search.citations.map((c) => c.title || '').join('');
+      }
+    }
     return content;
   }
 
@@ -80,9 +96,14 @@ export const extractMessageContent = (message: UIChatMessage): string => {
           if (block.reasoning?.content) {
             blockContent += block.reasoning.content;
           }
-          // Include tool results (part of conversation context)
+          // Include tool calls and results (part of conversation context)
           if (block.tools?.length) {
             block.tools.forEach((tool) => {
+              // Tool call arguments (model generated JSON)
+              if (tool.arguments) {
+                blockContent += tool.arguments;
+              }
+              // Tool result content
               if (tool.result?.content) {
                 blockContent += tool.result.content;
               }
@@ -121,11 +142,16 @@ export const extractMessageContent = (message: UIChatMessage): string => {
     return '';
   }
 
-  // compressedGroup: content (summary) + compressedMessages (recursive)
+  // compressedGroup: content (summary) + compressedMessages + pinnedMessages
   if (role === 'compressedGroup') {
     let content = message.content || '';
+    // Include compressedMessages (recursive)
     if (message.compressedMessages?.length) {
       content += message.compressedMessages.map(extractMessageContent).join('');
+    }
+    // Include pinnedMessages content
+    if (message.pinnedMessages?.length) {
+      content += message.pinnedMessages.map((p) => p.content || '').join('');
     }
     return content;
   }
