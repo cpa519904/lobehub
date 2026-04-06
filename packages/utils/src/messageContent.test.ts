@@ -163,8 +163,11 @@ describe('extractMessageContent', () => {
   describe('compare', () => {
     it('extracts content from columns array', () => {
       const message = {
+        id: '1',
         role: 'compare',
         content: '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
         columns: [
           [{ id: '1', role: 'assistant', content: 'Column A' }],
           [{ id: '2', role: 'assistant', content: 'Column B' }],
@@ -175,8 +178,11 @@ describe('extractMessageContent', () => {
 
     it('handles compareGroup role for compatibility', () => {
       const message = {
+        id: '1',
         role: 'compareGroup',
         content: '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
         columns: [
           [{ id: '1', role: 'assistant', content: 'Response A' }],
           [{ id: '2', role: 'assistant', content: 'Response B' }],
