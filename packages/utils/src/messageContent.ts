@@ -103,18 +103,11 @@ export const extractMessageContent = (message: UIChatMessage): string => {
     return '';
   }
 
-  // compressedGroup: content (summary) + compressedMessages + pinnedMessages
+  // compressedGroup: only return summary content
+  // Note: compressedMessages/pinnedMessages are UI snapshot metadata, not sent to model.
+  // The context pipeline (CompressedGroupRoleTransform) only uses the summary content.
   if (role === 'compressedGroup') {
-    let content = message.content || '';
-    // Include compressedMessages (recursive)
-    if (message.compressedMessages?.length) {
-      content += message.compressedMessages.map(extractMessageContent).join('');
-    }
-    // Include pinnedMessages content
-    if (message.pinnedMessages?.length) {
-      content += message.pinnedMessages.map((p) => p.content || '').join('');
-    }
-    return content;
+    return message.content || '';
   }
 
   // Fallback for unknown types

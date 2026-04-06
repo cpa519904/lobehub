@@ -303,7 +303,7 @@ describe('chatHelpers', () => {
         expect(chatHelpers.extractMessageContent(message)).toBe('Summary of conversation');
       });
 
-      it('includes compressedMessages content', () => {
+      it('ignores compressedMessages (UI metadata not sent to model)', () => {
         const message = {
           role: 'compressedGroup',
           content: 'Summary: ',
@@ -312,10 +312,11 @@ describe('chatHelpers', () => {
             { id: '2', role: 'assistant', content: 'Answer' },
           ],
         } as UIChatMessage;
-        expect(chatHelpers.extractMessageContent(message)).toBe('Summary: QuestionAnswer');
+        // Only content is counted; compressedMessages are UI snapshot metadata
+        expect(chatHelpers.extractMessageContent(message)).toBe('Summary: ');
       });
 
-      it('includes pinnedMessages content', () => {
+      it('ignores pinnedMessages (UI metadata not sent to model)', () => {
         const message = {
           role: 'compressedGroup',
           content: 'Summary',
@@ -324,9 +325,8 @@ describe('chatHelpers', () => {
             { id: '2', role: 'user', content: 'Follow-up' },
           ],
         } as UIChatMessage;
-        expect(chatHelpers.extractMessageContent(message)).toBe(
-          'SummaryImportant messageFollow-up',
-        );
+        // Only content is counted; pinnedMessages are UI snapshot metadata
+        expect(chatHelpers.extractMessageContent(message)).toBe('Summary');
       });
     });
   });
