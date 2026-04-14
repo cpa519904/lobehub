@@ -2,8 +2,7 @@ import type { Command } from 'commander';
 import pc from 'picocolors';
 
 import { getTrpcClient } from '../../api/client';
-import { getAuthInfo } from '../../api/http';
-import { streamAgentEvents } from '../../utils/agentStream';
+import { followAgentStream } from '../../utils/agentStream';
 import { log } from '../../utils/logger';
 
 export function registerLifecycleCommands(task: Command) {
@@ -71,10 +70,7 @@ export function registerLifecycleCommands(task: Command) {
           return;
         }
 
-        const { serverUrl, headers } = await getAuthInfo();
-        const streamUrl = `${serverUrl}/api/agent/stream?operationId=${encodeURIComponent(result.operationId)}`;
-
-        await streamAgentEvents(streamUrl, headers, {
+        await followAgentStream(result.operationId, {
           json: options.json,
           verbose: options.verbose,
         });
@@ -165,11 +161,8 @@ export function registerLifecycleCommands(task: Command) {
             return;
           }
 
-          // Connect to SSE stream and wait for completion
-          const { serverUrl, headers } = await getAuthInfo();
-          const streamUrl = `${serverUrl}/api/agent/stream?operationId=${encodeURIComponent(operationId)}`;
-
-          await streamAgentEvents(streamUrl, headers, {
+          // Connect to stream (WebSocket via Gateway, or fallback to SSE)
+          await followAgentStream(operationId, {
             json: options.json,
             verbose: options.verbose,
           });
