@@ -4,11 +4,13 @@ import type { Message, SentMessage, Thread } from 'chat';
 import { emoji } from 'chat';
 import debug from 'debug';
 
+import { AgentBotProviderModel } from '@/database/models/agentBotProvider';
 import { TopicModel } from '@/database/models/topic';
 import { UserModel } from '@/database/models/user';
 import type { LobeChatDatabase } from '@/database/type';
 import { createAbortError, isAbortError } from '@/server/services/agentRuntime/abort';
 import { AiAgentService } from '@/server/services/aiAgent';
+import { getMessageGatewayClient } from '@/server/services/gateway/MessageGatewayClient';
 import { isQueueAgentRuntimeEnabled } from '@/server/services/queue/impls';
 import { SystemAgentService } from '@/server/services/systemAgent';
 
@@ -82,6 +84,7 @@ async function safeSideEffect(fn: () => Promise<unknown>, label: string): Promis
 interface DiscordChannelContext {
   channel: { id: string; name?: string; topic?: string; type?: number };
   guild: { id: string };
+  thread?: { id: string; name?: string };
 }
 
 interface ThreadState {
@@ -90,18 +93,6 @@ interface ThreadState {
 }
 
 interface BridgeHandlerOpts {
-  /**
-   * Internal: when true, the caller already holds the `activeThreads` flag
-   * for this thread, so the callee must skip its own activeThreads check /
-   * add / delete (the parent caller owns the lifecycle).
-   *
-   * Used by `handleSubscribedMessage` when it recursively calls
-   * `handleMention` on a stale-topic reset or FK violation. Without this,
-   * the recursive call would either (a) trip its own activeThreads check
-   * and silently skip the message (race-prone) or (b) try to delete the
-   * flag in its finally and leave the parent's finally double-deleting.
-   */
-  _activeFlagHeldByCaller?: boolean;
   agentId: string;
   botContext?: ChatTopicBotContext;
   charLimit?: number;
@@ -232,24 +223,41 @@ export class AgentBridgeService {
 
   private async finishStartupFailure(params: {
     error?: unknown;
+    operationId?: string;
     progressMessage?: SentMessage;
     stopped?: boolean;
     thread: Thread<ThreadState>;
     userMessage: Message;
   }): Promise<void> {
-    const { error, progressMessage, stopped, thread, userMessage } = params;
+    const { error, operationId, progressMessage, stopped, thread, userMessage } = params;
     const errorMessage =
       error instanceof Error ? error.message : error ? String(error) : 'Agent execution failed';
 
+    log(
+      'finishStartupFailure: thread=%s, operationId=%s, stopped=%s, error=%s',
+      thread.id,
+      operationId,
+      stopped,
+      errorMessage,
+    );
+
     AgentBridgeService.clearActiveThread(thread.id);
+
+    const errorContent = stopped ? renderStopped(errorMessage) : renderError(operationId);
 
     if (progressMessage) {
       try {
-        await progressMessage.edit(
-          stopped ? renderStopped(errorMessage) : renderError(errorMessage),
-        );
+        await progressMessage.edit(errorContent);
       } catch (editError) {
         log('finishStartupFailure: failed to edit progress message: %O', editError);
+      }
+    } else {
+      // No placeholder message (e.g. gateway typing mode) — post a new message
+      // so the user still sees the error instead of a silently frozen typing indicator.
+      try {
+        await thread.post(errorContent);
+      } catch (postError) {
+        log('finishStartupFailure: failed to post error message: %O', postError);
       }
     }
 
@@ -333,8 +341,11 @@ export class AgentBridgeService {
         }
       } catch (error) {
         log('handleMention error: %O', error);
-        const msg = error instanceof Error ? error.message : String(error);
-        await thread.post(`**Agent Execution Failed**\n\`\`\`\n${msg}\n\`\`\``);
+        try {
+          await thread.post(renderError());
+        } catch (postError) {
+          log('handleMention: failed to post error message: %O', postError);
+        }
       }
     } finally {
       AgentBridgeService.activeThreads.delete(thread.id);
@@ -467,7 +478,11 @@ export class AgentBridgeService {
         }
 
         log('handleSubscribedMessage error: %O', error);
-        await thread.post(`**Agent Execution Failed**. Details:\n\`\`\`\n${errMsg}\n\`\`\``);
+        try {
+          await thread.post(`**Agent Execution Failed**. Details:\n\`\`\`\n${errMsg}\n\`\`\``);
+        } catch (postError) {
+          log('handleSubscribedMessage: failed to post error message: %O', postError);
+        }
       }
     } finally {
       AgentBridgeService.activeThreads.delete(thread.id);
@@ -499,7 +514,9 @@ export class AgentBridgeService {
     },
   ): Promise<{ reply: string; topicId: string }> {
     // Resolve bot platform context from platform registry
-    let botPlatformContext: { platformName: string; supportsMarkdown: boolean } | undefined;
+    let botPlatformContext:
+      | { platformName: string; supportsMarkdown: boolean; warnings?: string[] }
+      | undefined;
     if (opts.botContext?.platform) {
       const platformDef = platformRegistry.getPlatform(opts.botContext.platform);
       if (platformDef) {
@@ -525,17 +542,64 @@ export class AgentBridgeService {
     const aiAgentService = new AiAgentService(this.db, this.userId);
     const timezone = await this.loadTimezone();
 
-    await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+    // When the message-gateway is configured AND the platform supports typing
+    // indicators, skip the ack/progress message and rely on the gateway's
+    // alarm-based typing indicator throughout AI generation.
+    // Posting an ack message cancels platform-level typing (e.g. Discord), and the
+    // gateway typing makes ack redundant as user feedback.
+    // For platforms without typing support (no triggerTyping on messenger), the
+    // gateway typing is invisible, so we still send an ack message as user feedback.
+    const gwClient = getMessageGatewayClient();
+    const platformSupportsTyping =
+      client && botContext?.platformThreadId
+        ? !!client.getMessenger(botContext.platformThreadId).triggerTyping
+        : true;
+    const useGatewayTyping = gwClient.isEnabled && platformSupportsTyping;
 
     let progressMessage: SentMessage | undefined;
-    try {
-      progressMessage = await thread.post(renderStart(userMessage.text, { timezone }));
-    } catch (error) {
-      log('executeWithCallback: failed to post initial placeholder message: %O', error);
+    let gatewayConnectionId: string | undefined;
+    if (useGatewayTyping) {
+      log('executeWithWebhooks: using gateway typing, skipping ack message');
+
+      // Platform typing (best-effort, must not block AI generation)
+      await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+
+      // Start gateway typing immediately so the alarm keeps it alive through
+      // the entire AI generation (platform typing expires after ~10s).
+      if (botContext?.platformThreadId && botContext?.applicationId) {
+        const platform = botContext.platformThreadId.split(':')[0];
+        try {
+          const row = await AgentBotProviderModel.findByPlatformAndAppId(
+            this.db,
+            platform,
+            botContext.applicationId,
+          );
+          if (row?.id) {
+            gatewayConnectionId = row.id;
+            gwClient.startTyping(row.id, botContext.platformThreadId!).catch((err) => {
+              log('executeWithWebhooks: gateway startTyping failed: %O', err);
+            });
+          }
+        } catch (err) {
+          log('executeWithWebhooks: gateway provider lookup failed: %O', err);
+        }
+      }
+    } else {
+      await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+      try {
+        progressMessage = await thread.post(renderStart(userMessage.text, { timezone }));
+      } catch (error) {
+        log('executeWithWebhooks: failed to post initial placeholder message: %O', error);
+      }
     }
 
-    const files = await this.resolveFiles(userMessage, client);
+    const { files, warnings: fileWarnings } = await this.resolveFiles(userMessage, client);
     const prompt = this.formatPrompt(userMessage, client);
+
+    // Attach file warnings to botPlatformContext for injection via context engine
+    if (fileWarnings?.length && botPlatformContext) {
+      botPlatformContext.warnings = fileWarnings;
+    }
 
     // Build webhook config for production mode
     const callbackUrl = '/api/agent/webhooks/bot-callback';
@@ -543,6 +607,13 @@ export class AgentBridgeService {
       applicationId: botContext?.applicationId,
       platformThreadId: botContext?.platformThreadId,
       progressMessageId: progressMessage?.id,
+      // Pass thread name only if it's user-set.
+      // Bot-generated threads use "Thread <locale date>" (e.g. "Thread 4/9/2026, 6:00:00 PM"),
+      // which always starts with "Thread " followed by a digit.
+      threadName:
+        channelContext?.thread?.name && /^Thread \d/.test(channelContext.thread.name)
+          ? undefined
+          : channelContext?.thread?.name,
       userMessageId: userMessage.id,
     };
 
@@ -582,6 +653,7 @@ export class AgentBridgeService {
       client,
       displayToolCalls,
       files,
+      gatewayConnectionId,
       progressMessage,
       prompt,
       topicId,
@@ -635,7 +707,11 @@ export class AgentBridgeService {
           botContext,
           botPlatformContext,
           discordContext: channelContext
-            ? { channel: channelContext.channel, guild: channelContext.guild }
+            ? {
+                channel: channelContext.channel,
+                guild: channelContext.guild,
+                thread: channelContext.thread,
+              }
             : undefined,
           files,
           hooks: [
@@ -692,6 +768,7 @@ export class AgentBridgeService {
     if (!result.success) {
       await this.finishStartupFailure({
         error: result.error,
+        operationId: result.operationId,
         progressMessage,
         thread,
         userMessage,
@@ -740,6 +817,7 @@ export class AgentBridgeService {
       client?: PlatformClient;
       displayToolCalls?: boolean;
       files?: any;
+      gatewayConnectionId?: string;
       progressMessage?: SentMessage;
       prompt: string;
       topicId?: string;
@@ -757,6 +835,7 @@ export class AgentBridgeService {
       client,
       displayToolCalls,
       files,
+      gatewayConnectionId,
       prompt,
       topicId,
       trigger,
@@ -766,8 +845,18 @@ export class AgentBridgeService {
     let { progressMessage } = opts;
     let operationStartTime = 0;
 
+    const stopGatewayTyping = () => {
+      if (gatewayConnectionId && botContext?.platformThreadId) {
+        const gwClient = getMessageGatewayClient();
+        gwClient.stopTyping(gatewayConnectionId, botContext.platformThreadId).catch((err) => {
+          log('executeWithCallback[local]: gateway stopTyping failed: %O', err);
+        });
+      }
+    };
+
     return new Promise<{ reply: string; topicId: string }>((resolve, reject) => {
       const timeout = setTimeout(() => {
+        stopGatewayTyping();
         reject(new Error(`Agent execution timed out`));
       }, EXECUTION_TIMEOUT);
 
@@ -783,7 +872,11 @@ export class AgentBridgeService {
           botContext,
           botPlatformContext,
           discordContext: channelContext
-            ? { channel: channelContext.channel, guild: channelContext.guild }
+            ? {
+                channel: channelContext.channel,
+                guild: channelContext.guild,
+                thread: channelContext.thread,
+              }
             : undefined,
           files,
           hooks: [
@@ -835,14 +928,20 @@ export class AgentBridgeService {
             {
               handler: async (event) => {
                 clearTimeout(timeout);
+                stopGatewayTyping();
 
                 const reason = event.reason;
                 log('onComplete: reason=%s', reason);
 
                 if (reason === 'error') {
                   const errorMsg = event.errorMessage || 'Agent execution failed';
+                  log(
+                    'onComplete: agent run failed, operationId=%s, errorMessage=%s',
+                    event.operationId,
+                    errorMsg,
+                  );
                   try {
-                    const errorText = renderError(errorMsg);
+                    const errorText = renderError(event.operationId);
                     if (progressMessage) {
                       await progressMessage.edit(errorText);
                     } else {
@@ -963,11 +1062,15 @@ export class AgentBridgeService {
           if (!result.success) {
             clearTimeout(timeout);
 
+            log(
+              'executeWithCallback[local]: startup failed, operationId=%s, error=%s',
+              result.operationId,
+              result.error,
+            );
+
             if (progressMessage) {
               try {
-                await progressMessage.edit(
-                  renderError(result.error || 'Agent operation failed to start'),
-                );
+                await progressMessage.edit(renderError(result.operationId));
               } catch (error) {
                 log('executeWithCallback[local]: failed to edit startup error: %O', error);
               }
@@ -1015,9 +1118,11 @@ export class AgentBridgeService {
             return;
           }
 
+          log('executeWithCallback[local]: startup error: %s', extractErrorMessage(error));
+
           if (progressMessage) {
             try {
-              await progressMessage.edit(renderError(extractErrorMessage(error)));
+              await progressMessage.edit(renderError());
             } catch (editError) {
               log('executeWithCallback[local]: failed to edit startup error: %O', editError);
             }
@@ -1041,6 +1146,7 @@ export class AgentBridgeService {
       const decoded = thread.adapter.decodeThreadId(thread.id) as {
         channelId?: string;
         guildId?: string;
+        threadId?: string;
       };
 
       if (!decoded?.guildId || !decoded?.channelId) {
@@ -1048,25 +1154,49 @@ export class AgentBridgeService {
         return undefined;
       }
 
-      // Fetch thread info to get channel name and metadata
-      const threadInfo = await thread.adapter.fetchThread(thread.id);
-      const raw = threadInfo.metadata?.raw as { topic?: string; type?: number } | undefined;
+      // Fetch parent channel info
+      const channelInfo = await thread.adapter.fetchThread(thread.id);
+      const raw = channelInfo.metadata?.raw as { topic?: string; type?: number } | undefined;
 
       const context: DiscordChannelContext = {
         channel: {
           id: decoded.channelId,
-          name: threadInfo.channelName,
+          name: channelInfo.channelName,
           topic: raw?.topic,
           type: raw?.type,
         },
         guild: { id: decoded.guildId },
       };
 
+      // When in a Discord thread, also fetch thread info.
+      // Discord threads are channels, so we can fetch via /channels/{threadId}
+      // by constructing a synthetic composite ID with threadId as the channelId slot.
+      if (decoded.threadId) {
+        try {
+          const syntheticId = `discord:${decoded.guildId}:${decoded.threadId}`;
+          const threadInfoResult = await thread.adapter.fetchThread(syntheticId);
+          context.thread = {
+            id: decoded.threadId,
+            name: threadInfoResult.channelName,
+          };
+          log(
+            'fetchChannelContext: thread=%s (%s)',
+            decoded.threadId,
+            threadInfoResult.channelName,
+          );
+        } catch (threadError) {
+          log('fetchChannelContext: failed to fetch thread info: %O', threadError);
+          // Still include thread ID even if name fetch fails
+          context.thread = { id: decoded.threadId };
+        }
+      }
+
       log(
-        'fetchChannelContext: guild=%s, channel=%s (%s)',
+        'fetchChannelContext: guild=%s, channel=%s (%s), thread=%s',
         decoded.guildId,
         decoded.channelId,
-        threadInfo.channelName,
+        channelInfo.channelName,
+        context.thread?.name ?? 'none',
       );
 
       return context;
@@ -1091,17 +1221,20 @@ export class AgentBridgeService {
   private async resolveFiles(
     message: Message,
     client?: PlatformClient,
-  ): Promise<
-    | Array<{
-        buffer?: Buffer;
-        mimeType?: string;
-        name?: string;
-        size?: number;
-        url?: string;
-      }>
-    | undefined
-  > {
-    return client?.extractFiles?.(message);
+  ): Promise<{
+    files?: Array<{
+      buffer?: Buffer;
+      mimeType?: string;
+      name?: string;
+      size?: number;
+      url?: string;
+    }>;
+    warnings?: string[];
+  }> {
+    const result = await client?.extractFiles?.(message);
+    if (!result) return {};
+    if (Array.isArray(result)) return { files: result };
+    return { files: result.files, warnings: result.warnings };
   }
 
   /**
