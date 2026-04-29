@@ -1,5 +1,8 @@
 import { isDesktop } from '@lobechat/const';
-import { HETEROGENEOUS_AGENT_CLIENT_CONFIGS } from '@lobechat/heterogeneous-agents/client';
+import {
+  getHeterogeneousAgentClientConfig,
+  HETEROGENEOUS_AGENT_CLIENT_CONFIGS,
+} from '@lobechat/heterogeneous-agents/client';
 import { Icon } from '@lobehub/ui';
 import { GroupBotSquareIcon } from '@lobehub/ui/icons';
 import { App } from 'antd';
@@ -12,6 +15,7 @@ import useSWRMutation from 'swr/mutation';
 
 import { useGroupTemplates } from '@/components/ChatGroupWizard/templates';
 import { DEFAULT_CHAT_GROUP_CHAT_CONFIG } from '@/const/settings';
+import { prepareCloudClaudeCodeSetup } from '@/features/CloudClaudeCode/SetupModal';
 import { useOptionalAgentModal } from '@/routes/(main)/home/_layout/Body/Agent/ModalProvider';
 import type { CreateAgentParams } from '@/services/agent';
 import type { GroupMemberConfig } from '@/services/chatGroup';
@@ -276,6 +280,44 @@ export const useCreateMenuItems = () => {
   );
 
   /**
+   * Create Cloud Claude Code agent menu item (Web only)
+   */
+  const createCloudClaudeCodeMenuItem = useCallback(
+    (options?: CreateAgentOptions): ItemType | null => {
+      if (isDesktop) return null;
+
+      return {
+        icon: <Icon icon={BotIcon} />,
+        key: 'newCloudClaudeCode',
+        label: t('newCloudClaudeCode'),
+        onClick: async (info) => {
+          info.domEvent?.stopPropagation();
+          const isReady = await prepareCloudClaudeCodeSetup();
+          if (!isReady) return;
+
+          const claudeCodeConfig = getHeterogeneousAgentClientConfig('claude-code');
+          const result = await storeCreateAgent({
+            config: {
+              agencyConfig: {
+                heterogeneousProvider: {
+                  type: 'cloud-claude-code',
+                },
+              },
+              avatar: claudeCodeConfig?.avatar || '🤖',
+              systemRole: '',
+              title: 'Cloud Claude Code',
+            },
+            groupId: options?.groupId,
+          });
+          await refreshAgentList();
+          navigate(`/agent/${result.agentId}`);
+        },
+      };
+    },
+    [t, storeCreateAgent, refreshAgentList, navigate],
+  );
+
+  /**
    * Create group chat menu item
    * Creates an empty group and navigates to its profile page
    */
@@ -366,6 +408,7 @@ export const useCreateMenuItems = () => {
     configMenuItem,
     createAgent,
     createAgentMenuItem,
+    createCloudClaudeCodeMenuItem,
     createEmptyGroup,
     createGroupChatMenuItem,
     createGroupFromTemplate,

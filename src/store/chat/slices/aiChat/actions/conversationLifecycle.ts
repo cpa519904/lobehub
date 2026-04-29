@@ -1,3 +1,4 @@
+/* eslint-disable no-console */
 // Disable the auto sort key eslint rule to make the code more logic and readable
 import type { CallAgentParams, CallAgentState } from '@lobechat/builtin-tool-agent-management';
 import {
@@ -400,10 +401,197 @@ export class ConversationLifecycleActionImpl {
       inputSendErrorMsg: undefined,
     });
 
-    // ── External agent mode: delegate to heterogeneous agent CLI (desktop only) ──
+    // ── External agent mode ──
     // Per-agent heterogeneousProvider config takes priority over the global gateway mode.
     const agentConfig = agentSelectors.getAgentConfigById(agentId)(getAgentStoreState());
     const heterogeneousProvider = agentConfig?.agencyConfig?.heterogeneousProvider;
+
+    // ── Cloud Claude Code: server-side sandbox execution ──
+    console.log('[CloudCC] heterogeneousProvider:', JSON.stringify(heterogeneousProvider));
+    if (heterogeneousProvider?.type === 'cloud-claude-code') {
+      console.log('[CloudCC] ✅ Entering cloud-claude-code branch');
+      console.log('[CloudCC] 1. Persisting messages to DB...');
+      // Persist messages to DB (same pattern as desktop hetero)
+      let cloudData: SendMessageServerResponse | undefined;
+      try {
+        cloudData = await aiChatService.sendMessageInServer(
+          {
+            agentId: operationContext.agentId,
+            groupId: operationContext.groupId ?? undefined,
+            newAssistantMessage: { provider: 'cloud-claude-code' },
+            newTopic: !operationContext.topicId
+              ? {
+                  title: message.slice(0, 20) || t('defaultTitle', { ns: 'topic' }),
+                  topicMessageIds: messages.map((m) => m.id),
+                }
+              : undefined,
+            newUserMessage: {
+              content: message,
+              editorData,
+              files: fileIdList,
+              pageSelections,
+              parentId,
+            },
+            threadId: operationContext.threadId ?? undefined,
+            topicFilter: this.#getTopicFilter(
+              operationContext.agentId,
+              operationContext.groupId ?? undefined,
+            ),
+            topicId: operationContext.topicId ?? undefined,
+          },
+          abortController,
+        );
+      } catch (e) {
+        console.error('[CloudClaudeCode] Failed to persist messages:', e);
+        this.#get().failOperation(operationId, {
+          message: e instanceof Error ? e.message : 'Unknown error',
+          type: 'CloudClaudeCodeError',
+        });
+        return;
+      }
+
+      console.log(
+        '[CloudCC] 2. sendMessageInServer result:',
+        cloudData ? 'OK' : 'EMPTY',
+        'topicId:',
+        cloudData?.topicId,
+        'assistantMsgId:',
+        cloudData?.assistantMessageId,
+      );
+
+      if (!cloudData) return;
+
+      const cloudContext = {
+        ...operationContext,
+        topicId: cloudData.topicId ?? operationContext.topicId,
+      };
+
+      // Replace optimistic messages with persisted ones
+      this.#get().replaceMessages(cloudData.messages, {
+        action: 'sendMessage/cloudCC',
+        context: cloudContext,
+      });
+
+      // Handle new topic creation
+      if (cloudData.isCreateNewTopic && cloudData.topicId) {
+        if (cloudData.topics) {
+          const pageSize = systemStatusSelectors.topicPageSize(useGlobalStore.getState());
+          this.#get().internal_updateTopics(operationContext.agentId, {
+            groupId: operationContext.groupId,
+            items: cloudData.topics.items,
+            pageSize,
+            total: cloudData.topics.total,
+          });
+        }
+        await this.#get().switchTopic(cloudData.topicId, {
+          clearNewKey: true,
+          skipRefreshMessage: true,
+        });
+      }
+
+      // Clean up temp messages
+      this.#get().internal_dispatchMessage(
+        { ids: [tempId, tempAssistantId], type: 'deleteMessages' },
+        { operationId },
+      );
+
+      this.#get().completeOperation(operationId);
+      this.#get().updateOperationMetadata(operationId, { inputEditorTempState: null });
+
+      // Create a child operation so the stop button shows
+      const { operationId: cloudOpId } = this.#get().startOperation({
+        context: cloudContext,
+        label: 'Cloud Claude Code',
+        metadata: { heterogeneousType: 'cloud-claude-code' },
+        parentOperationId: operationId,
+        type: 'execHeterogeneousAgent',
+      });
+
+      if (cloudData.assistantMessageId) {
+        this.#get().associateMessageWithOperation(cloudData.assistantMessageId, cloudOpId);
+      }
+
+      const hasCloudCCCompleted = (
+        messages: Array<{ id: string; metadata?: Record<string, any> }>,
+      ) =>
+        !!cloudData.assistantMessageId &&
+        messages.some(
+          (msg) =>
+            msg.id === cloudData.assistantMessageId &&
+            msg.metadata?.cloudClaudeCodeRunStatus === 'completed',
+        );
+
+      console.log('[CloudCC] 3. Operation created, calling cloudClaudeCode.start...');
+      // Fire-and-forget: start CC in sandbox via TRPC
+      const { lambdaClient } = await import('@/libs/trpc/client');
+      const topicId = cloudContext.topicId!;
+
+      lambdaClient.cloudClaudeCode.start
+        .mutate({
+          agentId,
+          assistantMessageId: cloudData.assistantMessageId,
+          prompt: message,
+          topicId,
+        })
+        .catch((e: unknown) => {
+          console.error('[CloudClaudeCode] start failed:', e);
+          clearInterval(pollInterval);
+          if (this.#get().operations?.[cloudOpId]?.status === 'running') {
+            this.#get().failOperation(cloudOpId, {
+              message: e instanceof Error ? e.message : 'Cloud Claude Code start failed',
+              type: 'CloudClaudeCodeError',
+            });
+          }
+        });
+
+      console.log('[CloudCC] 4. start mutation fired, starting polling...');
+      // Start polling for new messages from sandbox CC
+      let isPolling = false;
+      const pollInterval = setInterval(async () => {
+        if (isPolling) return;
+        isPolling = true;
+
+        try {
+          const msgs = await messageService.getMessages(cloudContext);
+          this.#get().replaceMessages(msgs, { context: cloudContext });
+
+          if (hasCloudCCCompleted(msgs)) {
+            clearInterval(pollInterval);
+            if (this.#get().operations?.[cloudOpId]?.status === 'running') {
+              this.#get().completeOperation(cloudOpId);
+            }
+          }
+        } catch {
+          // Ignore polling errors
+        } finally {
+          isPolling = false;
+        }
+      }, 3000);
+
+      // Register cancel handler: stop polling + cancel sandbox
+      this.#get().onOperationCancel?.(cloudOpId, async () => {
+        clearInterval(pollInterval);
+        // TODO: call cancel endpoint to kill sandbox CC process
+      });
+
+      // Auto-stop polling after 10 minutes (safety net)
+      setTimeout(
+        () => {
+          clearInterval(pollInterval);
+          if (this.#get().operations?.[cloudOpId]?.status === 'running') {
+            this.#get().completeOperation(cloudOpId);
+          }
+        },
+        10 * 60 * 1000,
+      );
+
+      return {
+        assistantMessageId: cloudData.assistantMessageId,
+        userMessageId: cloudData.userMessageId,
+      };
+    }
+
+    // ── Desktop heterogeneous agent mode (desktop only) ──
     if (isDesktop && heterogeneousProvider) {
       // Resolve cwd up-front so the new topic is bound to a project at
       // creation time. Otherwise the row stays NULL until the post-execution
