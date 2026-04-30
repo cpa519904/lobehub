@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 
 import type { DocumentItem, NewAgentDocument, NewDocument } from '../../schemas';
 import { agentDocuments, documents } from '../../schemas';
@@ -28,6 +28,13 @@ import {
 } from './types';
 
 export * from './types';
+
+interface AgentDocumentQueryOptions {
+  cursor?: string;
+  deletedOnly?: boolean;
+  includeDeleted?: boolean;
+  limit?: number;
+}
 
 export class AgentDocumentModel {
   private userId: string;
@@ -71,9 +78,12 @@ export class AgentDocumentModel {
       deletedByUserId: settings.deletedByUserId,
       description: doc.description ?? null,
       documentId: settings.documentId,
+      editorData: doc.editorData ?? null,
+      fileType: doc.fileType,
       filename: doc.filename ?? '',
       id: settings.id,
       metadata: (doc.metadata as Record<string, any> | null) ?? null,
+      parentId: doc.parentId ?? null,
       policy,
       policyLoadFormat,
       policyLoadPosition: settings.policyLoadPosition,
@@ -87,6 +97,62 @@ export class AgentDocumentModel {
     };
   }
 
+  private buildDeletedAtFilters(options?: AgentDocumentQueryOptions) {
+    if (options?.deletedOnly) return [isNotNull(agentDocuments.deletedAt)];
+    if (options?.includeDeleted) return [];
+
+    return [isNull(agentDocuments.deletedAt)];
+  }
+
+  private normalizeListOffset(cursor?: string): number {
+    if (!cursor) return 0;
+
+    const parsed = Number.parseInt(cursor, 10);
+
+    // Offset cursors keep the first VFS pagination pass storage-neutral.
+    // Callers that need opaque cursors can wrap this model helper at the service layer later.
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  private async listByParentIds(
+    agentId: string,
+    parentIds: string[],
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument[]> {
+    if (parentIds.length === 0) return [];
+
+    const results = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          inArray(documents.parentId, parentIds),
+          ...this.buildDeletedAtFilters(options),
+        ),
+      )
+      .orderBy(asc(agentDocuments.createdAt), asc(agentDocuments.id));
+
+    return results.map(({ settings, doc }) => this.toAgentDocument(settings, doc));
+  }
+
+  /**
+   * Associates an existing document row with an agent document binding.
+   *
+   * Use when:
+   * - A document already exists and should become visible to an agent.
+   * - Managed mount providers need to bind pre-created document tree nodes.
+   *
+   * Expects:
+   * - `documentId` belongs to the current user.
+   * - Duplicate filenames are allowed; path-style callers resolve visible duplicates separately.
+   *
+   * Returns:
+   * - The inserted agent document binding id, or an empty id when the source document is missing.
+   *
+   */
   async associate(params: {
     agentId: string;
     documentId: string;
@@ -94,47 +160,68 @@ export class AgentDocumentModel {
   }): Promise<{ id: string }> {
     const { agentId, documentId, policyLoad } = params;
 
-    // Verify the document belongs to the current user
-    const doc = await this.db.query.documents.findFirst({
-      where: and(eq(documents.id, documentId), eq(documents.userId, this.userId)),
+    return this.db.transaction(async (trx) => {
+      const [doc] = await trx
+        .select()
+        .from(documents)
+        .where(and(eq(documents.id, documentId), eq(documents.userId, this.userId)))
+        .limit(1);
+
+      if (!doc) return { id: '' };
+
+      const [result] = await trx
+        .insert(agentDocuments)
+        .values({
+          accessPublic: 0,
+          accessSelf:
+            AgentAccess.EXECUTE |
+            AgentAccess.LIST |
+            AgentAccess.READ |
+            AgentAccess.WRITE |
+            AgentAccess.DELETE,
+          accessShared: 0,
+          agentId,
+          documentId,
+          policyLoad: policyLoad ?? PolicyLoad.PROGRESSIVE,
+          policyLoadFormat: DocumentLoadFormat.RAW,
+          policyLoadPosition: DocumentLoadPosition.BEFORE_FIRST_USER,
+          policyLoadRule: DocumentLoadRule.ALWAYS,
+          userId: this.userId,
+        })
+        .onConflictDoNothing()
+        .returning({ id: agentDocuments.id });
+
+      return { id: result?.id };
     });
-
-    if (!doc) return { id: '' };
-
-    const [result] = await this.db
-      .insert(agentDocuments)
-      .values({
-        accessPublic: 0,
-        accessSelf:
-          AgentAccess.EXECUTE |
-          AgentAccess.LIST |
-          AgentAccess.READ |
-          AgentAccess.WRITE |
-          AgentAccess.DELETE,
-        accessShared: 0,
-        agentId,
-        documentId,
-        policyLoad: policyLoad ?? PolicyLoad.PROGRESSIVE,
-        policyLoadFormat: DocumentLoadFormat.RAW,
-        policyLoadPosition: DocumentLoadPosition.BEFORE_FIRST_USER,
-        policyLoadRule: DocumentLoadRule.ALWAYS,
-        userId: this.userId,
-      })
-      .onConflictDoNothing()
-      .returning({ id: agentDocuments.id });
-
-    return { id: result?.id };
   }
 
+  /**
+   * Creates a document row and links it to an agent in one transaction.
+   *
+   * Use when:
+   * - Creating ordinary agent-visible VFS files or folders.
+   * - Creating model-owned documents that still need agent document policy metadata.
+   *
+   * Expects:
+   * - `filename` is a single VFS segment supplied by the caller.
+   * - Duplicate filenames are allowed; path-style callers resolve visible duplicates separately.
+   *
+   * Returns:
+   * - The created agent document with joined document content and metadata.
+   *
+   */
   async create(
     agentId: string,
     filename: string,
     content: string,
     params?: {
       createdAt?: Date;
+      editorData?: Record<string, any>;
+      fileType?: string;
       loadPosition?: DocumentLoadPosition;
       loadRules?: DocumentLoadRules;
       metadata?: Record<string, any>;
+      parentId?: string | null;
       policy?: AgentDocumentPolicy;
       policyLoad?: PolicyLoad;
       templateId?: string;
@@ -144,9 +231,12 @@ export class AgentDocumentModel {
   ): Promise<AgentDocument> {
     const {
       createdAt,
+      editorData,
+      fileType = 'agent/document',
       loadPosition,
       loadRules,
       metadata,
+      parentId,
       policy,
       policyLoad,
       templateId,
@@ -163,8 +253,10 @@ export class AgentDocumentModel {
         content,
         createdAt,
         description: metadata?.description,
-        fileType: 'agent/document',
+        editorData,
+        fileType,
         filename,
+        parentId,
         metadata,
         source: `agent-document://${agentId}/${encodeURIComponent(filename)}`,
         sourceType: 'file',
@@ -214,6 +306,7 @@ export class AgentDocumentModel {
     documentId: string,
     params?: {
       content?: string;
+      editorData?: Record<string, any>;
       loadPosition?: DocumentLoadPosition;
       loadRules?: Partial<DocumentLoadRules>;
       metadata?: Record<string, any>;
@@ -221,7 +314,8 @@ export class AgentDocumentModel {
       policyLoad?: PolicyLoad;
     },
   ): Promise<void> {
-    const { content, loadPosition, loadRules, metadata, policy, policyLoad } = params ?? {};
+    const { content, editorData, loadPosition, loadRules, metadata, policy, policyLoad } =
+      params ?? {};
 
     const existing = await this.findById(documentId);
 
@@ -257,7 +351,7 @@ export class AgentDocumentModel {
     };
 
     await this.db.transaction(async (trx) => {
-      if (content !== undefined || metadata !== undefined) {
+      if (content !== undefined || editorData !== undefined || metadata !== undefined) {
         const documentUpdate: Partial<NewDocument> = {};
 
         if (content !== undefined) {
@@ -265,6 +359,10 @@ export class AgentDocumentModel {
           documentUpdate.content = content;
           documentUpdate.totalCharCount = stats.totalCharCount;
           documentUpdate.totalLineCount = stats.totalLineCount;
+        }
+
+        if (editorData !== undefined) {
+          documentUpdate.editorData = editorData;
         }
 
         if (metadata !== undefined) {
@@ -285,6 +383,21 @@ export class AgentDocumentModel {
     });
   }
 
+  /**
+   * Renames an agent document by updating the backing document filename and title.
+   *
+   * Use when:
+   * - A caller wants title-style rename behavior.
+   * - The document should keep its binding, content, policy, and document identity.
+   *
+   * Expects:
+   * - `newTitle` is a human-readable title that can be normalized into a filename.
+   * - Duplicate filenames are allowed; path-style callers resolve visible duplicates separately.
+   *
+   * Returns:
+   * - The renamed agent document, or `undefined` when the binding is not visible.
+   *
+   */
   async rename(documentId: string, newTitle: string): Promise<AgentDocument | undefined> {
     const existing = await this.findById(documentId);
     if (!existing) return undefined;
@@ -295,14 +408,59 @@ export class AgentDocumentModel {
     const filename = buildDocumentFilename(title);
     const source = `agent-document://${existing.agentId}/${encodeURIComponent(filename)}`;
 
-    await this.db
-      .update(documents)
-      .set({
-        filename,
-        source,
-        title,
-      })
-      .where(and(eq(documents.id, existing.documentId), eq(documents.userId, this.userId)));
+    await this.db.transaction(async (trx) => {
+      await trx
+        .update(documents)
+        .set({
+          filename,
+          source,
+          title,
+        })
+        .where(and(eq(documents.id, existing.documentId), eq(documents.userId, this.userId)));
+    });
+
+    return this.findById(documentId);
+  }
+
+  /**
+   * Moves or renames an agent document without changing its binding or document identity.
+   *
+   * Use when:
+   * - VFS `rename(from, to)` needs filesystem-style metadata mutation
+   * - Callers must preserve document id, agent document id, policy, history, and load settings
+   *
+   * Expects:
+   * - `filename` is already validated as a single VFS path segment
+   * - `parentId` points to a document row owned by the same user, or `null` for root
+   * - Duplicate filenames are allowed; path-style callers resolve visible duplicates separately
+   *
+   * Returns:
+   * - The same agent document binding after the backing document row is moved
+   *
+   */
+  async movePath(
+    documentId: string,
+    params: { filename: string; parentId: string | null },
+  ): Promise<AgentDocument | undefined> {
+    const existing = await this.findById(documentId);
+    if (!existing) return undefined;
+
+    const filename = params.filename.trim();
+    if (!filename) return existing;
+
+    const source = `agent-document://${existing.agentId}/${encodeURIComponent(filename)}`;
+
+    await this.db.transaction(async (trx) => {
+      await trx
+        .update(documents)
+        .set({
+          filename,
+          parentId: params.parentId,
+          source,
+          title: filename,
+        })
+        .where(and(eq(documents.id, existing.documentId), eq(documents.userId, this.userId)));
+    });
 
     return this.findById(documentId);
   }
@@ -317,6 +475,7 @@ export class AgentDocumentModel {
       : `copy-${Date.now()}-${existing.filename}`;
 
     return this.create(existing.agentId, filename, existing.content, {
+      editorData: existing.editorData || undefined,
       title,
       loadPosition:
         (existing.policy?.context?.position as DocumentLoadPosition | undefined) ||
@@ -356,7 +515,17 @@ export class AgentDocumentModel {
     return this.findById(documentId);
   }
 
-  async findById(documentId: string): Promise<AgentDocument | undefined> {
+  async findById(
+    documentId: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument | undefined> {
+    return this.findByIdWithOptions(documentId, options);
+  }
+
+  async findByIdWithOptions(
+    documentId: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument | undefined> {
     const [result] = await this.db
       .select({ doc: documents, settings: agentDocuments })
       .from(agentDocuments)
@@ -365,7 +534,7 @@ export class AgentDocumentModel {
         and(
           eq(agentDocuments.id, documentId),
           eq(agentDocuments.userId, this.userId),
-          isNull(agentDocuments.deletedAt),
+          ...this.buildDeletedAtFilters(options),
         ),
       )
       .limit(1);
@@ -375,12 +544,28 @@ export class AgentDocumentModel {
     return this.toAgentDocument(result.settings, result.doc);
   }
 
+  /**
+   * Updates an existing document by filename or creates a new one when missing.
+   *
+   * Use when:
+   * - Callers want idempotent writes keyed by agent and filename.
+   * - Existing document policy and metadata should be merged on update.
+   *
+   * Expects:
+   * - `filename` addresses the current agent's ordinary filename lookup.
+   * - Duplicate filenames are allowed; the first matching filename is the oldest live binding.
+   *
+   * Returns:
+   * - The updated or created agent document.
+   *
+   */
   async upsert(
     agentId: string,
     filename: string,
     content: string,
     params?: {
       createdAt?: Date;
+      editorData?: Record<string, any>;
       loadPosition?: DocumentLoadPosition;
       loadRules?: DocumentLoadRules;
       metadata?: Record<string, any>;
@@ -392,6 +577,7 @@ export class AgentDocumentModel {
   ): Promise<AgentDocument> {
     const {
       createdAt,
+      editorData,
       loadPosition,
       loadRules,
       metadata,
@@ -412,6 +598,7 @@ export class AgentDocumentModel {
 
       await this.update(existing.id, {
         content,
+        editorData,
         loadPosition,
         loadRules: mergedRules,
         metadata: mergedMetadata,
@@ -424,6 +611,7 @@ export class AgentDocumentModel {
 
     return this.create(agentId, filename, content, {
       createdAt,
+      editorData,
       loadPosition,
       loadRules,
       metadata,
@@ -443,6 +631,35 @@ export class AgentDocumentModel {
         and(
           eq(agentDocuments.userId, this.userId),
           eq(agentDocuments.agentId, agentId),
+          isNull(agentDocuments.deletedAt),
+        ),
+      )
+      .orderBy(desc(agentDocuments.updatedAt));
+
+    return results.map(({ settings, doc }) => {
+      const item = this.toAgentDocument(settings, doc);
+      return {
+        ...item,
+        loadRules: parseLoadRules(item),
+      };
+    });
+  }
+
+  async findByDocumentIds(
+    agentId: string,
+    documentIds: string[],
+  ): Promise<AgentDocumentWithRules[]> {
+    if (documentIds.length === 0) return [];
+
+    const results = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          inArray(agentDocuments.documentId, documentIds),
           isNull(agentDocuments.deletedAt),
         ),
       )
@@ -497,7 +714,11 @@ export class AgentDocumentModel {
     });
   }
 
-  async findByFilename(agentId: string, filename: string): Promise<AgentDocument | undefined> {
+  async findByFilename(
+    agentId: string,
+    filename: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument | undefined> {
     const [result] = await this.db
       .select({ doc: documents, settings: agentDocuments })
       .from(agentDocuments)
@@ -507,7 +728,98 @@ export class AgentDocumentModel {
           eq(agentDocuments.userId, this.userId),
           eq(agentDocuments.agentId, agentId),
           eq(documents.filename, filename),
-          isNull(agentDocuments.deletedAt),
+          ...this.buildDeletedAtFilters(options),
+        ),
+      )
+      .orderBy(asc(agentDocuments.createdAt), asc(agentDocuments.id))
+      .limit(1);
+
+    if (!result) return undefined;
+
+    return this.toAgentDocument(result.settings, result.doc);
+  }
+
+  async findByParentAndFilename(
+    agentId: string,
+    parentId: string | null,
+    filename: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument | undefined> {
+    const [result] = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          eq(documents.filename, filename),
+          parentId ? eq(documents.parentId, parentId) : isNull(documents.parentId),
+          ...this.buildDeletedAtFilters(options),
+        ),
+      )
+      .orderBy(asc(agentDocuments.createdAt), asc(agentDocuments.id))
+      .limit(1);
+
+    if (!result) return undefined;
+
+    return this.toAgentDocument(result.settings, result.doc);
+  }
+
+  /**
+   * Lists agent document bindings that share one tree segment.
+   *
+   * Use when:
+   * - VFS callers need to choose the visible entry for a path segment
+   * - Migration checks need to detect duplicate `parentId + filename` rows
+   *
+   * Expects:
+   * - `parentId` is the canonical document row parent id, not the agent document id
+   *
+   * Returns:
+   * - Matching bindings ordered oldest first so duplicate filename resolution is deterministic
+   */
+  async listByParentAndFilename(
+    agentId: string,
+    parentId: string | null,
+    filename: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument[]> {
+    const results = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          eq(documents.filename, filename),
+          parentId ? eq(documents.parentId, parentId) : isNull(documents.parentId),
+          ...this.buildDeletedAtFilters(options),
+        ),
+      )
+      .orderBy(asc(agentDocuments.createdAt), asc(agentDocuments.id))
+      .limit(options?.limit ?? 9999)
+      .offset(this.normalizeListOffset(options?.cursor));
+
+    return results.map(({ settings, doc }) => this.toAgentDocument(settings, doc));
+  }
+
+  async findByDocumentId(
+    agentId: string,
+    documentId: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument | undefined> {
+    const [result] = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          eq(agentDocuments.documentId, documentId),
+          ...this.buildDeletedAtFilters(options),
         ),
       )
       .orderBy(desc(agentDocuments.updatedAt))
@@ -516,6 +828,73 @@ export class AgentDocumentModel {
     if (!result) return undefined;
 
     return this.toAgentDocument(result.settings, result.doc);
+  }
+
+  async listByParent(
+    agentId: string,
+    parentId: string | null,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument[]> {
+    const results = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          parentId ? eq(documents.parentId, parentId) : isNull(documents.parentId),
+          ...this.buildDeletedAtFilters(options),
+        ),
+      )
+      .orderBy(asc(agentDocuments.createdAt), asc(agentDocuments.id))
+      .limit(options?.limit ?? 9999)
+      .offset(this.normalizeListOffset(options?.cursor));
+
+    return results.map(({ settings, doc }) => this.toAgentDocument(settings, doc));
+  }
+
+  async listDeletedByAgent(agentId: string): Promise<AgentDocument[]> {
+    const results = await this.db
+      .select({ doc: documents, settings: agentDocuments })
+      .from(agentDocuments)
+      .innerJoin(documents, eq(agentDocuments.documentId, documents.id))
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          eq(agentDocuments.agentId, agentId),
+          eq(documents.userId, this.userId),
+          isNotNull(agentDocuments.deletedAt),
+        ),
+      )
+      .orderBy(desc(agentDocuments.deletedAt), desc(agentDocuments.updatedAt));
+
+    return results.map(({ settings, doc }) => this.toAgentDocument(settings, doc));
+  }
+
+  async listSubtreeByDocumentId(
+    agentId: string,
+    rootDocumentId: string,
+    options?: AgentDocumentQueryOptions,
+  ): Promise<AgentDocument[]> {
+    const root = await this.findByDocumentId(agentId, rootDocumentId, options);
+
+    if (!root) return [];
+
+    const subtree = [root];
+    const pendingParentIds = [root.documentId];
+
+    while (pendingParentIds.length > 0) {
+      const parentIds = pendingParentIds.splice(0, pendingParentIds.length);
+      const children = await this.listByParentIds(agentId, parentIds, options);
+
+      for (const child of children) {
+        subtree.push(child);
+        pendingParentIds.push(child.documentId);
+      }
+    }
+
+    return subtree;
   }
 
   async delete(documentId: string, deleteReason?: string): Promise<void> {
@@ -537,6 +916,139 @@ export class AgentDocumentModel {
           isNull(agentDocuments.deletedAt),
         ),
       );
+  }
+
+  async deleteSubtreeByDocumentId(
+    agentId: string,
+    rootDocumentId: string,
+    deleteReason?: string,
+  ): Promise<void> {
+    const subtree = await this.listSubtreeByDocumentId(agentId, rootDocumentId);
+
+    if (subtree.length === 0) return;
+
+    await this.db
+      .update(agentDocuments)
+      .set({
+        policyLoad: PolicyLoad.DISABLED,
+        deleteReason,
+        deletedAt: new Date(),
+        deletedByAgentId: null,
+        deletedByUserId: this.userId,
+      })
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          inArray(
+            agentDocuments.id,
+            subtree.map((item) => item.id),
+          ),
+          isNull(agentDocuments.deletedAt),
+        ),
+      );
+  }
+
+  /**
+   * Restores a soft-deleted agent document binding to the live tree.
+   *
+   * Use when:
+   * - Moving a deleted document back into active VFS visibility.
+   * - Preserving the existing document row and agent document id.
+   *
+   * Expects:
+   * - `documentId` may refer to a deleted binding owned by the current user.
+   * - Duplicate filenames are allowed; path-style callers resolve visible duplicates separately.
+   *
+   * Returns:
+   * - Nothing; missing bindings are ignored.
+   *
+   */
+  async restore(documentId: string): Promise<void> {
+    const existing = await this.findByIdWithOptions(documentId, { includeDeleted: true });
+
+    if (!existing) return;
+
+    await this.db.transaction(async (trx) => {
+      await trx
+        .update(agentDocuments)
+        .set({
+          deleteReason: null,
+          deletedAt: null,
+          deletedByAgentId: null,
+          deletedByUserId: null,
+          policyLoad: PolicyLoad.PROGRESSIVE,
+        })
+        .where(and(eq(agentDocuments.id, documentId), eq(agentDocuments.userId, this.userId)));
+    });
+  }
+
+  async restoreSubtreeByDocumentId(agentId: string, rootDocumentId: string): Promise<void> {
+    const subtree = await this.listSubtreeByDocumentId(agentId, rootDocumentId, {
+      includeDeleted: true,
+    });
+
+    if (subtree.length === 0) return;
+
+    await this.db
+      .update(agentDocuments)
+      .set({
+        deleteReason: null,
+        deletedAt: null,
+        deletedByAgentId: null,
+        deletedByUserId: null,
+        policyLoad: PolicyLoad.PROGRESSIVE,
+      })
+      .where(
+        and(
+          eq(agentDocuments.userId, this.userId),
+          inArray(
+            agentDocuments.id,
+            subtree.map((item) => item.id),
+          ),
+        ),
+      );
+  }
+
+  async permanentlyDelete(documentId: string): Promise<void> {
+    const existing = await this.findByIdWithOptions(documentId, { includeDeleted: true });
+
+    if (!existing) return;
+
+    await this.db.transaction(async (trx) => {
+      await trx
+        .delete(agentDocuments)
+        .where(and(eq(agentDocuments.id, documentId), eq(agentDocuments.userId, this.userId)));
+
+      await trx
+        .delete(documents)
+        .where(and(eq(documents.id, existing.documentId), eq(documents.userId, this.userId)));
+    });
+  }
+
+  async permanentlyDeleteSubtreeByDocumentId(
+    agentId: string,
+    rootDocumentId: string,
+  ): Promise<void> {
+    const subtree = await this.listSubtreeByDocumentId(agentId, rootDocumentId, {
+      includeDeleted: true,
+    });
+
+    if (subtree.length === 0) return;
+
+    const agentDocumentIds = subtree.map((item) => item.id);
+    const documentIds = subtree.map((item) => item.documentId);
+
+    await this.db.transaction(async (trx) => {
+      await trx
+        .delete(agentDocuments)
+        .where(
+          and(eq(agentDocuments.userId, this.userId), inArray(agentDocuments.id, agentDocumentIds)),
+        );
+
+      await trx
+        .delete(documents)
+        .where(and(eq(documents.userId, this.userId), inArray(documents.id, documentIds)));
+    });
   }
 
   async deleteByAgent(agentId: string, deleteReason?: string): Promise<void> {

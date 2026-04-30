@@ -8,8 +8,9 @@ import { taskService } from '@/services/task';
 import type { StoreSetter } from '@/store/types';
 
 import type { TaskStore } from '../../store';
+import { useTaskStore } from '../../store';
 import type { TaskDetailDispatch } from './reducer';
-import { taskDetailReducer } from './reducer';
+import { findSubtaskParentId, taskDetailReducer } from './reducer';
 
 type CreatedTask = NonNullable<Awaited<ReturnType<typeof taskService.create>>['data']>;
 type DeletedTask = NonNullable<Awaited<ReturnType<typeof taskService.delete>>['data']>;
@@ -28,6 +29,20 @@ export interface TaskUpdatePayload {
 }
 
 const FETCH_TASK_DETAIL_KEY = 'fetchTaskDetail';
+const TASK_DETAIL_POLL_INTERVAL = 10_000;
+
+// Poll while the task itself or any topic activity is still in flight, so the
+// UI picks up status transitions (running → completed/failed) without needing
+// a manual refresh. Returns false once everything settles so SWR stops polling.
+const hasInFlightActivity = (detail: TaskDetailData | undefined): boolean => {
+  if (!detail) return false;
+  if (detail.status === 'running' || detail.status === 'pending') return true;
+  return (
+    detail.activities?.some(
+      (a) => a.type === 'topic' && (a.status === 'running' || a.status === 'pending'),
+    ) ?? false
+  );
+};
 
 type Setter = StoreSetter<TaskStore>;
 
@@ -177,7 +192,10 @@ export class TaskDetailSliceActionImpl {
   setActiveTaskId = (taskId?: string): void => {
     if (this.#get().activeTaskId === taskId) return;
     this.#set(
-      { activeTaskId: taskId, activeTopicDrawerTopicId: undefined },
+      {
+        activeTaskId: taskId,
+        activeTopicDrawerTopicId: undefined,
+      },
       false,
       'setActiveTaskId',
     );
@@ -195,7 +213,14 @@ export class TaskDetailSliceActionImpl {
 
   unpinDocument = async (taskId: string, documentId: string): Promise<void> => {
     await taskService.unpinDocument(taskId, documentId);
+    // taskId here is the source (owning) task — may be a descendant of the
+    // task currently open. The detail page's SWR cache is keyed by activeTaskId,
+    // so revalidate that too; otherwise the artifact stays visible until reload.
     await this.internal_refreshTaskDetail(taskId);
+    const activeTaskId = this.#get().activeTaskId;
+    if (activeTaskId && activeTaskId !== taskId) {
+      await this.internal_refreshTaskDetail(activeTaskId);
+    }
   };
 
   updateTask = async (id: string, data: TaskUpdatePayload): Promise<void> => {
@@ -204,19 +229,30 @@ export class TaskDetailSliceActionImpl {
       ...rest,
       ...(assigneeAgentId !== undefined ? { agentId: assigneeAgentId } : {}),
     };
+
+    // Snapshot every map entry the optimistic patch will touch BEFORE dispatch.
+    // activeTaskId can change mid-flight, and the patch can mutate a parent's
+    // cached subtree in addition to `id`, so rollback must target both.
+    const patchedParentId = findSubtaskParentId(this.#get().taskDetailMap, id);
+    const snapshotActiveTaskId = this.#get().activeTaskId;
+    const refreshPatchedTargets = async (): Promise<void> => {
+      const targets = new Set<string>([id]);
+      if (patchedParentId) targets.add(patchedParentId);
+      if (snapshotActiveTaskId) targets.add(snapshotActiveTaskId);
+      await Promise.all(
+        Array.from(targets).map((target) => this.internal_refreshTaskDetail(target)),
+      );
+    };
+
     this.internal_dispatchTaskDetail({ id, type: 'updateTaskDetail', value: optimistic });
     this.#set({ taskSaveStatus: 'saving' }, false, 'updateTask/saving');
 
     try {
       await taskService.update(id, data);
       this.#set({ taskSaveStatus: 'saved' }, false, 'updateTask/saved');
-      if (assigneeAgentId !== undefined) {
-        await this.#get().refreshTaskList();
-      }
     } catch (error) {
       this.#set({ taskSaveStatus: 'idle' }, false, 'updateTask/error');
-      // Revert by refreshing from server
-      await this.internal_refreshTaskDetail(id);
+      await refreshPatchedTargets();
       message.error(
         t('taskDetail.updateFailed', {
           defaultValue: 'Failed to update task',
@@ -225,14 +261,26 @@ export class TaskDetailSliceActionImpl {
       );
       throw error;
     }
+
+    if (assigneeAgentId !== undefined) {
+      await Promise.all([this.#get().refreshTaskList(), refreshPatchedTargets()]).catch(() => {});
+    }
   };
 
   useFetchTaskDetail = (taskId?: string) => {
+    // Drive polling from a reactive boolean. SWR's function-form refreshInterval
+    // is a trap here: it's only re-evaluated after a timer fires, so if the first
+    // call (with undefined cache data) returns 0, no timer is ever scheduled and
+    // polling never starts — even once real data arrives.
+    const shouldPoll = useTaskStore((s) => {
+      const detail = taskId ? s.taskDetailMap[taskId] : undefined;
+      return hasInFlightActivity(detail);
+    });
+
     return useClientDataSWR(
       taskId ? [FETCH_TASK_DETAIL_KEY, taskId] : null,
-      async ([, id]: [string, string]) => {
-        return this.fetchTaskDetail(id);
-      },
+      async ([, id]: [string, string]) => this.fetchTaskDetail(id),
+      { refreshInterval: shouldPoll ? TASK_DETAIL_POLL_INTERVAL : 0 },
     );
   };
 

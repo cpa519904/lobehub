@@ -10,7 +10,7 @@ import { createPathScopeAudit } from '@lobechat/builtin-tool-local-system';
 import { PageAgentIdentifier } from '@lobechat/builtin-tool-page-agent';
 import { manualModeExcludeToolIds } from '@lobechat/builtin-tools';
 import { isDesktop } from '@lobechat/const';
-import { generateToolsFromManifest, type ToolsEngine } from '@lobechat/context-engine';
+import { type ToolsEngine } from '@lobechat/context-engine';
 import { buildTaskDetailPrompt, buildTaskListPrompt } from '@lobechat/prompts';
 import {
   type ConversationContext,
@@ -22,13 +22,18 @@ import { t } from 'i18next';
 
 import { createAgentToolsEngine } from '@/helpers/toolEngineering';
 import { type ResolvedAgentConfig } from '@/services/chat/mecha';
-import { resolveAgentConfig } from '@/services/chat/mecha';
+import { composeEnabledTools, resolveAgentConfig } from '@/services/chat/mecha';
 import { localFileService } from '@/services/electron/localFileService';
 import { messageService } from '@/services/message';
 import { getAgentStoreState } from '@/store/agent';
 import { agentSelectors } from '@/store/agent/selectors';
 import { createAgentExecutors } from '@/store/chat/agents/createAgentExecutors';
+import { emitClientAgentSignalSourceEvent } from '@/store/chat/slices/aiChat/actions/agentSignalBridge';
 import { type ChatStore, useChatStore } from '@/store/chat/store';
+import {
+  notifyDesktopHumanApprovalRequired,
+  resolveNotificationNavigatePath,
+} from '@/store/chat/utils/desktopNotification';
 import { getTaskStoreState } from '@/store/task';
 import { pageAgentRuntime } from '@/store/tool/slices/builtin/executors/lobe-page-agent';
 import { type StoreSetter } from '@/store/types';
@@ -200,23 +205,14 @@ export class StreamingExecutorActionImpl {
       toolIds: mergedToolIds,
     });
 
-    // --- Merge injected manifests (generic, caller-driven) ---
-    const injectedManifests = initialContext?.initialContext?.injectedManifests;
-    const existingIdSet = new Set(toolsDetailed.enabledToolIds);
-    // Skip manifests whose identifier is already enabled (dedup)
-    const newInjected = injectedManifests?.filter((m) => !existingIdSet.has(m.identifier)) ?? [];
-
-    const enabledToolIds = [
-      ...toolsDetailed.enabledToolIds,
-      ...newInjected.map((m) => m.identifier),
-    ];
-    const enabledManifests = [...toolsDetailed.enabledManifests, ...newInjected];
-    const injectedTools = newInjected.flatMap((m) => generateToolsFromManifest(m));
-    const tools = toolsDetailed.tools
-      ? [...toolsDetailed.tools, ...injectedTools]
-      : injectedTools.length > 0
-        ? injectedTools
-        : undefined;
+    const { enabledToolIds, enabledManifests, tools } = composeEnabledTools({
+      context: {
+        isPageEditorReady: pageAgentRuntime.isReady(),
+        scope,
+      },
+      injectedManifests: initialContext?.initialContext?.injectedManifests,
+      toolsDetailed,
+    });
 
     // Use enabledManifests directly to avoid getEnabledPluginManifests adding default tools again
     const toolManifestMap = Object.fromEntries(
@@ -285,7 +281,7 @@ export class StreamingExecutorActionImpl {
     // Build initialContext for page editor if lobe-page-agent is enabled
     let runtimeInitialContext: RuntimeInitialContext | undefined;
 
-    if (enabledToolIds.includes(PageAgentIdentifier)) {
+    if (scope === 'page' && enabledToolIds.includes(PageAgentIdentifier)) {
       try {
         // Get page content context from page agent runtime
         const pageContentContext = pageAgentRuntime.getPageContentContext('both');
@@ -320,12 +316,17 @@ export class StreamingExecutorActionImpl {
 
         if (viewedTask.type === 'list') {
           contextPrompt = buildTaskListPrompt({
+            defaultAssigneeAgentId: operation.context.defaultTaskAssigneeAgentId,
             tasks: taskState.tasks,
             total: taskState.tasksTotal || taskState.tasks.length,
           });
         } else {
           const detail = taskState.taskDetailMap[viewedTask.taskId];
-          if (detail) contextPrompt = buildTaskDetailPrompt({ task: detail });
+          if (detail)
+            contextPrompt = buildTaskDetailPrompt({
+              defaultAssigneeAgentId: operation.context.defaultTaskAssigneeAgentId,
+              task: detail,
+            });
         }
 
         if (contextPrompt) {
@@ -456,6 +457,18 @@ export class StreamingExecutorActionImpl {
       originalMessages.length,
       disableTools,
     );
+    void emitClientAgentSignalSourceEvent({
+      payload: {
+        agentId,
+        operationId,
+        parentMessageId,
+        parentMessageType,
+        threadId: threadId ?? undefined,
+        topicId: topicId ?? undefined,
+      },
+      sourceId: `${operationId}:client:start`,
+      sourceType: 'client.runtime.start',
+    });
 
     // Create a new array to avoid modifying the original messages
     const messages = [...originalMessages];
@@ -568,7 +581,9 @@ export class StreamingExecutorActionImpl {
       // Use selectTodosFromMessages selector (shared with UI display)
       const todos = selectTodosFromMessages(currentDBMessages);
       // Accumulate activated tool IDs from lobe-activator messages
-      const activatedToolIds = selectActivatedToolIdsFromMessages(currentDBMessages);
+      const activatedToolIds = selectActivatedToolIdsFromMessages(currentDBMessages)?.filter(
+        (id) => scope === 'page' || id !== PageAgentIdentifier,
+      );
       // Accumulate activated skills from activateSkill messages
       const activatedSkills = selectActivatedSkillsFromMessages(currentDBMessages);
       const hasQueuedMessages = (this.#get().queuedMessages[contextKey]?.length ?? 0) > 0;
@@ -580,7 +595,7 @@ export class StreamingExecutorActionImpl {
       });
 
       // If page agent is enabled, get the latest XML for stepPageEditor
-      if (nextContext.initialContext?.pageEditor) {
+      if (scope === 'page' && nextContext.initialContext?.pageEditor) {
         try {
           const pageContentContext = pageAgentRuntime.getPageContentContext('xml');
           stepContext.stepPageEditor = {
@@ -634,6 +649,15 @@ export class StreamingExecutorActionImpl {
         switch (event.type) {
           case 'done': {
             log('[internal_execAgentRuntime] Received done event');
+            break;
+          }
+
+          case 'human_approve_required': {
+            await notifyDesktopHumanApprovalRequired(this.#get, {
+              agentId,
+              groupId,
+              topicId,
+            });
             break;
           }
 
@@ -751,6 +775,7 @@ export class StreamingExecutorActionImpl {
               editorData: merged.editorData,
               files: mergedFiles,
               message: mergedContent,
+              metadata: merged.metadata,
             })
             .catch((e: unknown) => {
               console.error(
@@ -795,6 +820,17 @@ export class StreamingExecutorActionImpl {
     }
 
     log('[internal_execAgentRuntime] completed');
+    void emitClientAgentSignalSourceEvent({
+      payload: {
+        agentId,
+        operationId,
+        status: state.status,
+        threadId: threadId ?? undefined,
+        topicId: topicId ?? undefined,
+      },
+      sourceId: `${operationId}:client:complete`,
+      sourceType: 'client.runtime.complete',
+    });
 
     // Desktop notification (if not in tools calling mode)
     if (isDesktop) {
@@ -819,8 +855,11 @@ export class StreamingExecutorActionImpl {
             if (agentMeta?.title) notificationTitle = agentMeta.title;
           }
 
+          const navigatePath = resolveNotificationNavigatePath({ agentId, groupId, topicId });
+
           await desktopNotificationService.showNotification({
             body: markdownToTxt(lastAssistant.content),
+            navigate: navigatePath ? { path: navigatePath } : undefined,
             title: notificationTitle,
           });
         }

@@ -1,5 +1,5 @@
-import { type GlobalState } from '../initialState';
-import { INITIAL_STATUS } from '../initialState';
+import type { GlobalState, ModelDetailPanelExpandedKey } from '../initialState';
+import { DEFAULT_MODEL_DETAIL_PANEL_EXPANDED_KEYS, INITIAL_STATUS } from '../initialState';
 
 export const systemStatus = (s: GlobalState) => s.status;
 
@@ -20,6 +20,7 @@ const pagePageSize = (s: GlobalState): number => s.status.pagePageSize || 20;
 const taskListViewOptions = (s: GlobalState) =>
   s.status.taskListViewOptions || {
     groupBy: 'status',
+    hideCompleted: true,
     orderBy: 'updatedAt',
     orderCompletedByRecency: true,
     orderDirection: 'asc',
@@ -29,15 +30,25 @@ const taskListViewOptions = (s: GlobalState) =>
 const taskCreateInlineCollapsed = (s: GlobalState): boolean =>
   s.status.taskCreateInlineCollapsed ?? false;
 
+export const DEFAULT_KANBAN_HIDDEN_COLUMNS: string[] = ['done', 'canceled'];
+
+const taskKanbanHiddenColumns = (s: GlobalState): string[] =>
+  s.status.taskKanbanHiddenColumns ?? DEFAULT_KANBAN_HIDDEN_COLUMNS;
+
+const taskKanbanHiddenPanelCollapsed = (s: GlobalState): boolean =>
+  s.status.taskKanbanHiddenPanelCollapsed ?? false;
+
 export const DEFAULT_HIDDEN_SECTIONS: string[] = ['memory'];
 
 const hiddenSidebarSections = (s: GlobalState): string[] =>
   s.status.hiddenSidebarSections ?? DEFAULT_HIDDEN_SECTIONS;
 
 export const DEFAULT_SIDEBAR_ITEMS: string[] = [
+  'tasks',
   'pages',
   'recents',
   'agent',
+  'image',
   'community',
   'resource',
   'memory',
@@ -156,12 +167,16 @@ const mobileShowTopic = (s: GlobalState) => s.status.mobileShowTopic;
 const mobileShowPortal = (s: GlobalState) => s.status.mobileShowPortal;
 const showRightPanel = (s: GlobalState) => !s.status.zenMode && s.status.showRightPanel;
 const showLeftPanel = (s: GlobalState) => !s.status.zenMode && s.status.showLeftPanel;
+const showPageAgentPanel = (s: GlobalState) => !s.status.zenMode && s.status.showPageAgentPanel;
+const showTaskAgentPanel = (s: GlobalState) => !s.status.zenMode && s.status.showTaskAgentPanel;
 const showFilePanel = (s: GlobalState) => s.status.showFilePanel;
 const showImagePanel = (s: GlobalState) => s.status.showImagePanel;
 const showImageTopicPanel = (s: GlobalState) => s.status.showImageTopicPanel;
 const hidePWAInstaller = (s: GlobalState) => s.status.hidePWAInstaller;
 const isShowCredit = (s: GlobalState) => s.status.isShowCredit;
 const language = (s: GlobalState) => s.status.language || 'auto';
+const modelDetailPanelExpandedKeys = (s: GlobalState): ModelDetailPanelExpandedKey[] =>
+  s.status.modelDetailPanelExpandedKeys ?? [...DEFAULT_MODEL_DETAIL_PANEL_EXPANDED_KEYS];
 const modelSwitchPanelGroupMode = (s: GlobalState) =>
   s.status.modelSwitchPanelGroupMode || 'byProvider';
 const modelSwitchPanelWidth = (s: GlobalState) => s.status.modelSwitchPanelWidth || 460;
@@ -216,6 +231,8 @@ const isBannerDismissed =
 const tokenDisplayFormatShort = (s: GlobalState) =>
   s.status.tokenDisplayFormatShort !== undefined ? s.status.tokenDisplayFormatShort : true;
 
+const homeSelectedAgentId = (s: GlobalState) => s.status.homeSelectedAgentId;
+
 export const systemStatusSelectors = {
   agentBuilderPanelWidth,
   agentPageSize,
@@ -228,6 +245,7 @@ export const systemStatusSelectors = {
   groupAgentBuilderPanelWidth,
   hiddenSidebarSections,
   hidePWAInstaller,
+  homeSelectedAgentId,
   imagePanelWidth,
   imageTopicViewMode,
   imageTopicPanelWidth,
@@ -240,6 +258,7 @@ export const systemStatusSelectors = {
   leftPanelWidth,
   mobileShowPortal,
   mobileShowTopic,
+  modelDetailPanelExpandedKeys,
   modelSwitchPanelGroupMode,
   modelSwitchPanelWidth,
   pageAgentPanelWidth,
@@ -247,6 +266,8 @@ export const systemStatusSelectors = {
   portalWidth,
   recentPageSize,
   taskCreateInlineCollapsed,
+  taskKanbanHiddenColumns,
+  taskKanbanHiddenPanelCollapsed,
   taskListViewOptions,
   sidebarItems,
   sessionGroupKeys,
@@ -255,8 +276,10 @@ export const systemStatusSelectors = {
   showImagePanel,
   showImageTopicPanel,
   showLeftPanel,
+  showPageAgentPanel,
   showRightPanel,
   showSystemRole,
+  showTaskAgentPanel,
   showVideoPanel,
   showVideoTopicPanel,
   systemStatus,

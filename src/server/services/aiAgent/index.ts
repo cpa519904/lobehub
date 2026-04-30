@@ -3,11 +3,13 @@ import { BUILTIN_AGENT_SLUGS, getAgentRuntimeConfig } from '@lobechat/builtin-ag
 import { builtinSkills } from '@lobechat/builtin-skills';
 import { LocalSystemManifest } from '@lobechat/builtin-tool-local-system';
 import { MessageToolIdentifier } from '@lobechat/builtin-tool-message';
+import { PageAgentIdentifier } from '@lobechat/builtin-tool-page-agent';
 import {
   type DeviceAttachment,
   generateSystemPrompt,
   RemoteDeviceManifest,
 } from '@lobechat/builtin-tool-remote-device';
+import { TaskIdentifier } from '@lobechat/builtin-tool-task';
 import { builtinTools, manualModeExcludeToolIds } from '@lobechat/builtin-tools';
 import { LOADING_FLAT } from '@lobechat/const';
 import type {
@@ -18,6 +20,7 @@ import type {
 } from '@lobechat/context-engine';
 import { SkillEngine } from '@lobechat/context-engine';
 import type { LobeChatDatabase } from '@lobechat/database';
+import { buildTaskManagerDefaultsPrompt } from '@lobechat/prompts';
 import type {
   ChatFileItem,
   ChatTopicBotContext,
@@ -41,6 +44,7 @@ import { AiModelModel } from '@/database/models/aiModel';
 import { FileModel } from '@/database/models/file';
 import { MessageModel } from '@/database/models/message';
 import { PluginModel } from '@/database/models/plugin';
+import { TaskModel } from '@/database/models/task';
 import { ThreadModel } from '@/database/models/thread';
 import { TopicModel } from '@/database/models/topic';
 import { UserModel } from '@/database/models/user';
@@ -58,8 +62,10 @@ import { AgentDocumentsService } from '@/server/services/agentDocuments';
 import type { AgentRuntimeServiceOptions } from '@/server/services/agentRuntime';
 import { AgentRuntimeService } from '@/server/services/agentRuntime';
 import { getAbortError, isAbortError, throwIfAborted } from '@/server/services/agentRuntime/abort';
+import { hookDispatcher } from '@/server/services/agentRuntime/hooks';
 import { type AgentHook } from '@/server/services/agentRuntime/hooks/types';
 import { type StepLifecycleCallbacks } from '@/server/services/agentRuntime/types';
+import { enqueueAgentSignalSourceEvent } from '@/server/services/agentSignal';
 import { DocumentService } from '@/server/services/document';
 import { FileService } from '@/server/services/file';
 import { KlavisService } from '@/server/services/klavis';
@@ -192,6 +198,7 @@ export class AiAgentService {
   private readonly agentService: AgentService;
   private readonly messageModel: MessageModel;
   private readonly pluginModel: PluginModel;
+  private readonly taskModel: TaskModel;
   private readonly threadModel: ThreadModel;
   private readonly topicModel: TopicModel;
   private readonly agentRuntimeService: AgentRuntimeService;
@@ -210,11 +217,23 @@ export class AiAgentService {
     this.agentService = new AgentService(db, userId);
     this.messageModel = new MessageModel(db, userId);
     this.pluginModel = new PluginModel(db, userId);
+    this.taskModel = new TaskModel(db, userId);
     this.threadModel = new ThreadModel(db, userId);
     this.topicModel = new TopicModel(db, userId);
     this.agentRuntimeService = new AgentRuntimeService(db, userId, options?.runtimeOptions);
     this.marketService = new MarketService({ userInfo: { userId } });
     this.klavisService = new KlavisService({ db, userId });
+  }
+
+  private async resolveOperationTaskId(
+    idOrIdentifier?: string | null,
+  ): Promise<string | undefined> {
+    if (!idOrIdentifier) return;
+
+    // Task detail routes use human-readable identifiers such as `T-1`, while
+    // operation runtimes store this value in FK-backed records.
+    const task = await this.taskModel.resolve(idOrIdentifier);
+    return task?.id;
   }
 
   /**
@@ -277,6 +296,8 @@ export class AiAgentService {
     const identifier = agentId || slug!;
 
     log('execAgent: identifier=%s, prompt=%s', identifier, prompt.slice(0, 50));
+
+    const operationTaskId = await this.resolveOperationTaskId(taskId ?? appContext?.taskId);
 
     const assistantMessageRef: { current?: string } = {};
     const updateAbortedAssistantMessage = async (errorMessage: string) => {
@@ -353,6 +374,52 @@ export class AiAgentService {
           log('execAgent: merged builtin agent runtime plugins for slug=%s', agentSlug);
         }
       }
+    }
+
+    if (appContext?.scope !== 'page') {
+      agentConfig.plugins = agentConfig.plugins?.filter((id) => id !== PageAgentIdentifier);
+    }
+
+    if (appContext?.scope === 'page' && agentSlug !== BUILTIN_AGENT_SLUGS.pageAgent) {
+      const pageAgentRuntime = getAgentRuntimeConfig(BUILTIN_AGENT_SLUGS.pageAgent, {
+        model: agentConfig.model,
+        plugins: agentConfig.plugins ?? [],
+      });
+      const pageAgentSystemRole = pageAgentRuntime?.systemRole || '';
+
+      if (pageAgentSystemRole) {
+        agentConfig.systemRole = agentConfig.systemRole
+          ? `${agentConfig.systemRole}\n\n${pageAgentSystemRole}`
+          : pageAgentSystemRole;
+      }
+
+      agentConfig.plugins = agentConfig.plugins?.includes(PageAgentIdentifier)
+        ? agentConfig.plugins
+        : [PageAgentIdentifier, ...(agentConfig.plugins ?? [])];
+      agentConfig.chatConfig = {
+        ...agentConfig.chatConfig,
+        enableHistoryCount: false,
+      };
+      log('execAgent: injected page-agent runtime for page scope');
+    }
+
+    if (appContext?.scope === 'task' && agentSlug !== BUILTIN_AGENT_SLUGS.taskAgent) {
+      const taskAgentRuntime = getAgentRuntimeConfig(BUILTIN_AGENT_SLUGS.taskAgent, {
+        model: agentConfig.model,
+        plugins: agentConfig.plugins ?? [],
+      });
+      const taskAgentSystemRole = taskAgentRuntime?.systemRole || '';
+
+      if (taskAgentSystemRole) {
+        agentConfig.systemRole = agentConfig.systemRole
+          ? `${agentConfig.systemRole}\n\n${taskAgentSystemRole}`
+          : taskAgentSystemRole;
+      }
+
+      agentConfig.plugins = agentConfig.plugins?.includes(TaskIdentifier)
+        ? agentConfig.plugins
+        : [TaskIdentifier, ...(agentConfig.plugins ?? [])];
+      log('execAgent: injected task-agent runtime for task scope');
     }
 
     await throwIfExecutionAborted('agent configuration');
@@ -487,12 +554,12 @@ export class AiAgentService {
 
       // Prepare metadata with cronJobId, taskId, botContext, and bound device if provided
       const metadata =
-        cronJobId || taskId || botContext || requestedDeviceId
+        cronJobId || operationTaskId || botContext || requestedDeviceId
           ? {
               bot: botContext,
               boundDeviceId: requestedDeviceId,
               cronJobId: cronJobId || undefined,
-              taskId: taskId || undefined,
+              taskId: operationTaskId,
             }
           : undefined;
 
@@ -1257,6 +1324,24 @@ export class AiAgentService {
         });
     if (userMessageRecord) {
       log('execAgent: created user message %s', userMessageRecord.id);
+      await enqueueAgentSignalSourceEvent(
+        {
+          payload: {
+            agentId: resolvedAgentId,
+            message: prompt,
+            threadId: appContext?.threadId ?? undefined,
+            topicId,
+            trigger,
+            messageId: userMessageRecord.id,
+          },
+          sourceId: userMessageRecord.id,
+          sourceType: 'agent.user.message',
+        },
+        {
+          agentId: resolvedAgentId,
+          userId: this.userId,
+        },
+      );
     }
 
     // 14. Create assistant message placeholder in database
@@ -1325,6 +1410,53 @@ export class AiAgentService {
       },
     };
 
+    if (appContext?.scope !== 'page' && appContext?.documentId && topicId) {
+      try {
+        const topicDocuments = await this.agentDocumentsService.listDocumentsForTopic(
+          resolvedAgentId,
+          topicId,
+        );
+        const activeTopicDocument = topicDocuments.find(
+          (document) => document.documentId === appContext.documentId,
+        );
+
+        initialContext = {
+          ...initialContext,
+          initialContext: {
+            activeTopicDocument: {
+              agentDocumentId: activeTopicDocument?.id,
+              documentId: appContext.documentId,
+              title: activeTopicDocument?.title,
+            },
+          },
+        };
+      } catch (error) {
+        log('execAgent: failed to resolve active topic document context: %O', error);
+        initialContext = {
+          ...initialContext,
+          initialContext: {
+            activeTopicDocument: {
+              documentId: appContext.documentId,
+            },
+          },
+        };
+      }
+    }
+
+    if (appContext?.scope === 'task' && appContext.defaultTaskAssigneeAgentId) {
+      initialContext = {
+        ...initialContext,
+        initialContext: {
+          ...initialContext.initialContext,
+          taskManager: {
+            contextPrompt: buildTaskManagerDefaultsPrompt({
+              defaultAssigneeAgentId: appContext.defaultTaskAssigneeAgentId,
+            }),
+          },
+        },
+      };
+    }
+
     // 16b. Human-approval resume — override initialContext based on the
     // user's decision. The DB write above has already persisted the
     // intervention status, so `allMessages` reflects the decision for the
@@ -1346,6 +1478,7 @@ export class AiAgentService {
         // the plugin row fetched above; missing any of identifier/apiName
         // breaks the server-side tool executor dispatch.
         initialContext = {
+          initialContext: initialContext.initialContext,
           payload: {
             approvedToolCall: {
               apiName: resumeApprovalPlugin.apiName,
@@ -1438,8 +1571,12 @@ export class AiAgentService {
         userTimezone,
         appContext: {
           agentId: resolvedAgentId,
+          defaultTaskAssigneeAgentId: appContext?.defaultTaskAssigneeAgentId,
+          documentId: appContext?.documentId,
           groupId: appContext?.groupId,
-          taskId,
+          scope: appContext?.scope,
+          sourceMessageId: userMessageRecord?.id ?? parentMessageId ?? undefined,
+          taskId: operationTaskId,
           threadId: appContext?.threadId,
           topicId,
           trigger,
@@ -1633,7 +1770,8 @@ export class AiAgentService {
    * 3. Store operationId in Thread metadata
    */
   async execSubAgentTask(params: ExecSubAgentTaskParams): Promise<ExecSubAgentTaskResult> {
-    const { groupId, topicId, parentMessageId, agentId, instruction, title } = params;
+    const { groupId, topicId, parentMessageId, agentId, instruction, title, parentOperationId } =
+      params;
 
     log(
       'execSubAgentTask: agentId=%s, groupId=%s, topicId=%s, instruction=%s',
@@ -1642,6 +1780,18 @@ export class AiAgentService {
       topicId,
       instruction.slice(0, 50),
     );
+
+    // Dispatch beforeCallAgent hook on parent operation
+    if (parentOperationId) {
+      hookDispatcher
+        .dispatch(parentOperationId, 'beforeCallAgent', {
+          agentId,
+          instruction: instruction.slice(0, 200),
+          operationId: parentOperationId,
+          userId: this.userId,
+        })
+        .catch(() => {});
+    }
 
     // 1. Create Thread for isolated task execution
     const thread = await this.threadModel.create({
@@ -1705,6 +1855,30 @@ export class AiAgentService {
         },
         status: ThreadStatus.Failed,
       });
+
+      // Dispatch onCallAgentError hook
+      if (parentOperationId) {
+        hookDispatcher
+          .dispatch(parentOperationId, 'onCallAgentError', {
+            agentId,
+            error: result.error || 'Sub-agent execution failed',
+            operationId: parentOperationId,
+            userId: this.userId,
+          })
+          .catch(() => {});
+      }
+    } else if (parentOperationId) {
+      // Dispatch afterCallAgent hook
+      hookDispatcher
+        .dispatch(parentOperationId, 'afterCallAgent', {
+          agentId,
+          operationId: parentOperationId,
+          subOperationId: result.operationId,
+          success: true,
+          threadId: thread.id,
+          userId: this.userId,
+        })
+        .catch(() => {});
     }
 
     return {

@@ -207,12 +207,18 @@ export default {
   'analytics.telemetry.title': 'Send Anonymous Usage Data',
   'analytics.title': 'Analytics',
 
-  // Claude Code CLI status (shown on agent profile page in CC integration mode)
-  'ccStatus.account.label': 'Account',
-  'ccStatus.detecting': 'Detecting Claude Code CLI...',
-  'ccStatus.redetect': 'Re-detect',
-  'ccStatus.title': 'Claude Code CLI',
-  'ccStatus.unavailable': 'Claude Code CLI not found. Please install or configure it.',
+  // Heterogeneous agent CLI status (shown on agent profile page in integration mode)
+  'heterogeneousStatus.account.label': 'Account',
+  'heterogeneousStatus.auth.api': 'API',
+  'heterogeneousStatus.auth.label': 'Auth Method',
+  'heterogeneousStatus.auth.subscription': 'Subscription',
+  'heterogeneousStatus.command.edit': 'Edit command',
+  'heterogeneousStatus.command.label': 'Launch Command',
+  'heterogeneousStatus.command.placeholder': 'Command name or absolute path',
+  'heterogeneousStatus.detecting': 'Detecting {{name}} CLI...',
+  'heterogeneousStatus.plan.label': 'Plan',
+  'heterogeneousStatus.redetect': 'Re-detect',
+  'heterogeneousStatus.unavailable': '{{name}} CLI not found. Please install or configure it.',
   'checking': 'Checking...',
 
   // Credentials Management
@@ -462,6 +468,11 @@ export default {
   'notification.email.title': 'Email Notifications',
   'notification.inbox.desc': 'Show notifications in the in-app inbox',
   'notification.inbox.title': 'Inbox Notifications',
+  'notification.category.generation.title': 'Generation',
+  'notification.category.schedule.title': 'Scheduled tasks',
+  'notification.item.agent_cron_job_failed': 'Scheduled task failed',
+  'notification.item.image_generation_completed': 'Image generation completed',
+  'notification.item.video_generation_completed': 'Video generation completed',
   'notification.title': 'Notification Channels',
   'myAgents.actions.cancel': 'Cancel',
   'myAgents.actions.confirmDeprecate': 'Confirm Deprecate',
@@ -920,9 +931,6 @@ When I am ___, I need ___
   'systemAgent.promptRewrite.label': 'Model',
   'systemAgent.promptRewrite.modelDesc': 'Specify the model used to rewrite prompts',
   'systemAgent.promptRewrite.title': 'Prompt Rewrite Agent',
-  'systemAgent.queryRewrite.label': 'Model',
-  'systemAgent.queryRewrite.modelDesc': 'Specify the model used to optimize user inquiries',
-  'systemAgent.queryRewrite.title': 'Library query rewrite Agent',
   'systemAgent.thread.label': 'Model',
   'systemAgent.thread.modelDesc': 'The model designated for automatic renaming of subtopics',
   'systemAgent.thread.title': 'Subtopic Auto-Naming Agent',
@@ -1035,6 +1043,9 @@ When I am ___, I need ___
   'tools.builtins.lobe-agent-documents.title': 'Documents',
   'tools.builtins.lobe-agent-management.description': 'Create, manage, and orchestrate AI agents',
   'tools.builtins.lobe-agent-management.title': 'Agent Management',
+  'tools.builtins.lobe-agent-marketplace.description':
+    'Show users a curated Agent Marketplace card and record which templates they pick.',
+  'tools.builtins.lobe-agent-marketplace.title': 'Agent Marketplace',
   'tools.builtins.lobe-brief.description':
     'Report progress, deliver results, and request user decisions',
   'tools.builtins.lobe-brief.title': 'Brief Tools',

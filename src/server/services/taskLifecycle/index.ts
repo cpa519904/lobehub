@@ -1,4 +1,15 @@
-import { chainTaskTopicHandoff, TASK_TOPIC_HANDOFF_SCHEMA } from '@lobechat/prompts';
+import {
+  chainGenerateBrief,
+  chainTaskTopicHandoff,
+  GENERATE_BRIEF_SCHEMA,
+  TASK_TOPIC_HANDOFF_SCHEMA,
+} from '@lobechat/prompts';
+import type {
+  BriefArtifacts,
+  TaskItem,
+  TaskSchedulerContext,
+  TaskTopicHandoff,
+} from '@lobechat/types';
 import { DEFAULT_BRIEF_ACTIONS } from '@lobechat/types';
 import debug from 'debug';
 
@@ -10,8 +21,36 @@ import type { LobeChatDatabase } from '@/database/type';
 import { initModelRuntimeFromDB } from '@/server/modules/ModelRuntime';
 import { SystemAgentService } from '@/server/services/systemAgent';
 import { TaskReviewService } from '@/server/services/taskReview';
+import { createTaskSchedulerModule } from '@/server/services/taskScheduler';
+
+import {
+  isTrivialAssistantContent,
+  selectBriefPriority,
+  selectBriefType,
+  shouldEmitTopicBrief,
+} from './synthesize';
+
+/**
+ * Read the brief generation mode from `task.config.brief.mode`.
+ *
+ * Defaults to `'auto'` — programmatic synthesis in `synthesizeTopicBrief`
+ * is the standard path. `'agent'` is an explicit escape hatch that re-enables
+ * the legacy agent-driven `createBrief` tool flow.
+ */
+const getBriefMode = (task: TaskItem | null): 'agent' | 'auto' => {
+  const mode = (task?.config as { brief?: { mode?: string } } | null)?.brief?.mode;
+  return mode === 'agent' ? 'agent' : 'auto';
+};
 
 const log = debug('task-lifecycle');
+
+const TERMINAL_STATUSES = new Set(['canceled', 'completed', 'failed']);
+const isTerminal = (status: string) => TERMINAL_STATUSES.has(status);
+
+// Consecutive 'error' reasons after which we stop re-arming and let the
+// urgent brief surface for human attention. Hardcoded for now (per LOBE-8233);
+// move to task.config later if it needs to be tunable per-task.
+const HEARTBEAT_FAILURE_FUSE = 3;
 
 export interface TopicCompleteParams {
   errorMessage?: string;
@@ -75,32 +114,52 @@ export class TaskLifecycleService {
         );
       }
 
-      // 3. Auto-review (if configured)
-      if (currentTask && topicId && lastAssistantContent) {
-        await this.runAutoReview(
+      // 3. Auto-review (if configured) — Judge is the trusted accept signal:
+      //    when review passes, runAutoReview itself transitions the task to 'completed'.
+      //    Returns true if it terminated the task (completed/paused for retry/etc.).
+      const reviewTerminated =
+        currentTask && topicId && lastAssistantContent
+          ? await this.runAutoReview(
+              taskId,
+              taskIdentifier,
+              topicId,
+              lastAssistantContent,
+              currentTask,
+            )
+          : false;
+
+      if (reviewTerminated) return;
+
+      // 4. Synthesize a programmatic brief for the user (auto mode only).
+      //    The agent-driven `createBrief` tool path stays the default until
+      //    the GrowthBook flag flips. See LOBE-8333 for the rollout plan.
+      if (getBriefMode(currentTask) === 'auto' && currentTask && topicId && lastAssistantContent) {
+        await this.synthesizeTopicBrief(
           taskId,
           taskIdentifier,
           topicId,
           lastAssistantContent,
+          reason,
           currentTask,
         );
       }
 
-      // 4. Check if agent delivered a result brief → auto-complete
-      //    If the latest brief is type 'result' and no review is configured, complete the task
-      const reviewConfig = currentTask ? this.taskModel.getReviewConfig(currentTask) : null;
-      if (!reviewConfig?.enabled) {
-        const briefs = await this.briefModel.findByTaskId(taskId);
-        const latestBrief = briefs[0]; // sorted by createdAt desc
-        if (latestBrief?.type === 'result') {
-          await this.taskModel.updateStatus(taskId, 'completed', { error: null });
-          return;
+      // 5. Default post-tick transition.
+      //    - Automation tasks (heartbeat / schedule) loop running ↔ scheduled, so
+      //      a successful tick parks the task at 'scheduled' to wait for the next
+      //      tick. They never auto-pause on success — only `reason === 'error'`
+      //      below puts them in 'paused' for human attention.
+      //    - Non-automation tasks fall back to the legacy "pause for user review"
+      //      behavior: a 'result' brief from the agent is a *proposal* of
+      //      completion, and the user must explicitly approve via the brief action
+      //      to transition to 'completed'. Auto-complete only happens via the
+      //      Judge path above.
+      if (currentTask) {
+        if (currentTask.automationMode) {
+          await this.taskModel.updateStatus(taskId, 'scheduled', { error: null });
+        } else if (this.taskModel.shouldPauseOnTopicComplete(currentTask)) {
+          await this.taskModel.updateStatus(taskId, 'paused', { error: null });
         }
-      }
-
-      // 5. Checkpoint — pause for user review
-      if (currentTask && this.taskModel.shouldPauseOnTopicComplete(currentTask)) {
-        await this.taskModel.updateStatus(taskId, 'paused', { error: null });
       }
     } else if (reason === 'error') {
       if (topicId) await this.taskTopicModel.updateStatus(taskId, topicId, 'failed');
@@ -118,6 +177,95 @@ export class TaskLifecycleService {
       });
 
       await this.taskModel.updateStatus(taskId, 'paused');
+    }
+
+    // Heartbeat re-arm: re-read task state (status / context may have just
+    // been mutated by the branches above) and decide whether to publish the
+    // next tick.
+    const finalTask = await this.taskModel.findById(taskId);
+    if (finalTask) await this.maybeRearmHeartbeat(finalTask, reason);
+  }
+
+  /**
+   * Re-arm the next heartbeat tick after `onTopicComplete`.
+   *
+   * Skips when:
+   *   - task is not in heartbeat mode or has no positive interval
+   *   - task hit a terminal status (completed / canceled / failed)
+   *   - an unresolved urgent brief exists for this task (human is waiting)
+   *   - consecutive failures hit the fuse threshold (gives up until the user
+   *     resolves the urgent error brief)
+   */
+  private async maybeRearmHeartbeat(task: TaskItem, reason: string): Promise<void> {
+    if (task.automationMode !== 'heartbeat') return;
+    if (!task.heartbeatInterval || task.heartbeatInterval <= 0) return;
+    if (isTerminal(task.status)) return;
+
+    const ctx = (task.context as { scheduler?: TaskSchedulerContext } | null) ?? {};
+    const sched = ctx.scheduler ?? {};
+    let consecutiveFailures = sched.consecutiveFailures ?? 0;
+
+    if (reason === 'error') {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= HEARTBEAT_FAILURE_FUSE) {
+        log(
+          'fuse blown: task=%s consecutiveFailures=%d — not re-arming',
+          task.identifier,
+          consecutiveFailures,
+        );
+        await this.taskModel.updateContext(task.id, {
+          scheduler: { consecutiveFailures },
+        });
+        return;
+      }
+    } else if (reason === 'done') {
+      consecutiveFailures = 0;
+    }
+
+    // Exclude `error` briefs from the human-waiting check: error briefs are
+    // created on every error and are governed by the fuse counter above.
+    // Without this exclusion, the urgent error brief from the *just-completed*
+    // failure would block re-arm and the fuse threshold would be unreachable.
+    if (await this.briefModel.hasUnresolvedUrgentByTask(task.id, { excludeTypes: ['error'] })) {
+      log('skip re-arm: task=%s has unresolved urgent brief', task.identifier);
+      await this.taskModel.updateContext(task.id, {
+        scheduler: { consecutiveFailures },
+      });
+      return;
+    }
+
+    try {
+      const scheduler = createTaskSchedulerModule();
+
+      // Cancel any prior tick (defensive — we usually wouldn't have one
+      // pending here, since the prior tick has already fired to bring us
+      // into onTopicComplete).
+      if (sched.tickMessageId) {
+        await scheduler.cancelScheduled(sched.tickMessageId).catch(() => undefined);
+      }
+
+      const tickMessageId = await scheduler.scheduleNextTopic({
+        delay: task.heartbeatInterval,
+        taskId: task.id,
+        userId: this.userId,
+      });
+
+      await this.taskModel.updateContext(task.id, {
+        scheduler: {
+          consecutiveFailures,
+          scheduledAt: new Date().toISOString(),
+          tickMessageId,
+        },
+      });
+
+      log(
+        're-armed task=%s delay=%ds messageId=%s',
+        task.identifier,
+        task.heartbeatInterval,
+        tickMessageId,
+      );
+    } catch (e) {
+      console.warn('[TaskLifecycle] re-arm failed:', e);
     }
   }
 
@@ -175,8 +323,139 @@ export class TaskLifecycleService {
   }
 
   /**
+   * Programmatic brief synthesis for a completed topic.
+   *
+   * Fired only in `brief.mode === 'auto'` and only when neither the error nor
+   * the judge path has already produced a brief. Three-layer split:
+   *  - decision (whether to emit, which type, which priority): two stages —
+   *    a pure-rule pre-filter (`shouldEmitTopicBrief`) for cheap structural
+   *    skips, then an LLM verdict on the actual content (mid-process working
+   *    notes shouldn't surface as a delivery report)
+   *  - artifacts: programmatic DB query against task_documents
+   *  - title / summary: produced by the same LLM call as the verdict, in
+   *    user-facing language (deliberately separate from handoff, which is
+   *    agent-internal)
+   *
+   * Failures are swallowed — a missing brief should never block the task
+   * lifecycle. The caller still proceeds to the post-tick state transition.
+   */
+  private async synthesizeTopicBrief(
+    taskId: string,
+    taskIdentifier: string,
+    topicId: string,
+    lastAssistantContent: string,
+    reason: string,
+    currentTask: TaskItem,
+  ): Promise<void> {
+    try {
+      const reviewConfig = this.taskModel.getReviewConfig(currentTask);
+      const decisionInput = {
+        hasReviewConfigEnabled: !!reviewConfig?.enabled,
+        isTrivialContent: isTrivialAssistantContent(lastAssistantContent),
+        reason,
+        // We've already returned upstream when reviewTerminated was true; the
+        // remaining decision lives in shouldEmitTopicBrief itself.
+        reviewTerminated: false,
+        task: currentTask,
+      };
+
+      const decision = shouldEmitTopicBrief(decisionInput);
+      if (!decision.emit) {
+        log(
+          'synthesize: skip task=%s topic=%s reason=%s',
+          taskIdentifier,
+          topicId,
+          decision.reason,
+        );
+        return;
+      }
+
+      const briefType = selectBriefType(decisionInput);
+      const priority = selectBriefPriority(decisionInput);
+
+      const topicLink = await this.taskTopicModel.findByTopicId(topicId);
+      const topicStartedAt = topicLink?.createdAt ?? new Date(0);
+
+      const pinnedDocs = await this.taskModel.getDocumentsPinnedSince(taskId, topicStartedAt);
+      const artifacts: BriefArtifacts = { documents: pinnedDocs };
+
+      const handoff = (topicLink?.handoff as TaskTopicHandoff | null) ?? null;
+
+      const { model, provider } = await (this.systemAgentService as any).getTaskModelConfig(
+        'topic',
+      );
+
+      const payload = chainGenerateBrief({
+        artifacts,
+        handoff,
+        lastAssistantContent,
+        taskInstruction: currentTask.instruction || '',
+        taskName: currentTask.name || taskIdentifier,
+      });
+
+      const modelRuntime = await initModelRuntimeFromDB(this.db, this.userId, provider);
+      const result = await modelRuntime.generateObject(
+        {
+          messages: payload.messages as any[],
+          model,
+          schema: { name: 'task_topic_brief', schema: GENERATE_BRIEF_SCHEMA },
+        },
+        { metadata: { trigger: 'task-brief' } },
+      );
+
+      const generated = result as { emit?: boolean; summary?: string; title?: string };
+      // The LLM is the second-stage gate: even when the rule layer says "this
+      // could be a delivery", the model judges from actual content whether
+      // it's worth surfacing. Mid-process working notes / clarifications get
+      // emit=false here.
+      if (generated.emit === false) {
+        log(
+          'synthesize: LLM voted skip task=%s topic=%s reason=%s',
+          taskIdentifier,
+          topicId,
+          generated.summary?.slice(0, 80) || '(none)',
+        );
+        return;
+      }
+      if (!generated.title || !generated.summary) {
+        log(
+          'synthesize: LLM returned empty title/summary task=%s topic=%s',
+          taskIdentifier,
+          topicId,
+        );
+        return;
+      }
+
+      // `result` briefs render a fixed approval UI and intentionally have no
+      // default actions — see DEFAULT_BRIEF_ACTIONS comment.
+      const actions = briefType === 'result' ? null : (DEFAULT_BRIEF_ACTIONS[briefType] ?? null);
+
+      await this.briefModel.create({
+        actions,
+        artifacts,
+        priority,
+        summary: generated.summary,
+        taskId,
+        title: generated.title,
+        topicId,
+        type: briefType,
+      });
+
+      log('synthesize: brief created task=%s topic=%s type=%s', taskIdentifier, topicId, briefType);
+    } catch (e) {
+      console.warn('[TaskLifecycle] brief synthesis failed:', e);
+    }
+  }
+
+  /**
    * Run auto-review if configured.
-   * @returns true if auto-retry is in progress (caller should skip pause)
+   *
+   * Acts as a "Judge" accept signal: when review passes the task transitions to
+   * `completed` here; when it fails, the task is paused for retry or human action.
+   *
+   * @returns true if this method terminated the task lifecycle (caller should not
+   *          additionally pause/transition); false if review wasn't configured or
+   *          a non-terminal path was taken.
    */
   private async runAutoReview(
     taskId: string,
@@ -184,9 +463,9 @@ export class TaskLifecycleService {
     topicId: string,
     content: string,
     currentTask: any,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const reviewConfig = this.taskModel.getReviewConfig(currentTask);
-    if (!reviewConfig?.enabled || !reviewConfig.rubrics?.length) return;
+    if (!reviewConfig?.enabled || !reviewConfig.rubrics?.length) return false;
 
     try {
       const topicLinks = await this.taskTopicModel.findByTaskId(taskId);
@@ -220,14 +499,21 @@ export class TaskLifecycleService {
       });
 
       if (reviewResult.passed) {
+        // Judge is a trusted accept signal — the brief is created already-resolved
+        // (no actionable buttons in the UI) and the task transitions to 'completed'.
+        const now = new Date();
         await this.briefModel.create({
           priority: 'info',
+          resolvedAction: 'auto-judge-pass',
+          resolvedAt: now,
+          readAt: now,
           summary: `Review passed (score: ${reviewResult.overallScore}%, iteration: ${iteration}). ${content.slice(0, 150)}`,
           taskId,
           title: `${taskIdentifier} review passed`,
           type: 'result',
         });
-        return;
+        await this.taskModel.updateStatus(taskId, 'completed', { error: null });
+        return true;
       }
 
       if (reviewConfig.autoRetry && iteration < reviewConfig.maxIterations) {
@@ -241,24 +527,25 @@ export class TaskLifecycleService {
 
         // Pause so the webhook / polling loop can pick up and re-run
         await this.taskModel.updateStatus(taskId, 'paused', { error: null });
-        return;
+        return true;
       }
 
-      // Max iterations reached
+      // Max iterations reached — surface the (failed) result for human accept/retry.
+      // Type is `result` so the user's `approve` action is treated as a terminal
+      // accept signal (force-pass) by BriefService.resolve. Result briefs render
+      // a fixed single-button UI, so no custom actions are persisted.
       await this.briefModel.create({
-        actions: [
-          { key: 'retry', label: '🔄 重试', type: 'resolve' as const },
-          { key: 'approve', label: '✅ 强制通过', type: 'resolve' as const },
-          { key: 'feedback', label: '💬 修改意见', type: 'comment' as const },
-        ],
         priority: 'urgent',
         summary: `Review failed after ${iteration} iteration(s) (score: ${reviewResult.overallScore}%). Suggestions: ${reviewResult.suggestions?.join('; ') || 'none'}`,
         taskId,
         title: `${taskIdentifier} review failed — needs attention`,
-        type: 'decision',
+        type: 'result',
       });
+      await this.taskModel.updateStatus(taskId, 'paused', { error: null });
+      return true;
     } catch (e) {
       console.warn('[TaskLifecycle] auto-review failed:', e);
+      return false;
     }
   }
 }

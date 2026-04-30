@@ -3,12 +3,11 @@ import { Accordion, AccordionItem, Avatar, Empty, Flexbox, Icon, Tag, Text } fro
 import { cssVar } from 'antd-style';
 import dayjs from 'dayjs';
 import type { TFunction } from 'i18next';
-import { BotMessageSquare, CirclePlus, MessageCircle, MessagesSquare } from 'lucide-react';
+import { BotMessageSquare, CircleDot, CirclePlus, MessageCircle } from 'lucide-react';
 import { memo, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import AgentProfilePopup from '@/features/AgentProfileCard/AgentProfilePopup';
-import BriefCard from '@/features/DailyBrief/BriefCard';
 import type { BriefItem } from '@/features/DailyBrief/types';
 import { useTaskStore } from '@/store/task';
 import { taskActivitySelectors, taskDetailSelectors } from '@/store/task/selectors';
@@ -16,12 +15,13 @@ import { taskActivitySelectors, taskDetailSelectors } from '@/store/task/selecto
 import { styles } from '../shared/style';
 import CommentCard from './CommentCard';
 import CommentInput from './CommentInput';
+import TaskBriefCard from './TaskBriefCard';
 import TopicCard from './TopicCard';
 
 const ROW_TYPE_ICON = {
   comment: MessageCircle,
   created: CirclePlus,
-  topic: MessagesSquare,
+  topic: CircleDot,
 } as const;
 
 /** Convert a brief-type activity to the BriefItem shape expected by BriefCard. */
@@ -36,7 +36,7 @@ const toBriefItem = (act: TaskDetailActivity): BriefItem | null => {
       id: a.id,
       title: a.title,
     })),
-    artifacts: act.artifacts,
+    artifacts: act.artifacts ?? null,
     createdAt: act.createdAt ?? act.time ?? new Date().toISOString(),
     cronJobId: act.cronJobId ?? null,
     id: act.id,
@@ -97,7 +97,7 @@ const ActivityRow = memo<{ activity: TaskDetailActivity }>(({ activity }) => {
   );
 
   return (
-    <Flexbox horizontal align={'center'} gap={8} paddingBlock={4}>
+    <Flexbox horizontal align={'center'} gap={8} paddingBlock={4} paddingInline={9}>
       {isAgent && activity.author?.id ? (
         <AgentProfilePopup
           agent={{ avatar: activity.author.avatar, title: activity.author.name }}
@@ -133,11 +133,13 @@ const TaskActivities = memo(() => {
 
   const items = useMemo(
     () =>
-      activities.map((act, i) => ({
-        activity: act,
-        brief: act.type === 'brief' ? toBriefItem(act) : null,
-        key: act.id ?? `activity-${i}`,
-      })),
+      activities
+        .map((act, i) => ({
+          activity: act,
+          brief: act.type === 'brief' ? toBriefItem(act) : null,
+          key: act.id ?? `activity-${i}`,
+        }))
+        .reverse(),
     [activities],
   );
 
@@ -157,15 +159,16 @@ const TaskActivities = memo(() => {
         }
       >
         <Flexbox gap={12} paddingBlock={12} paddingInline={12}>
+          {activeTaskId && <CommentInput taskId={activeTaskId} />}
           {items.length > 0 ? (
             items.map(({ activity, brief, key }) => {
               if (brief) {
                 return (
-                  <BriefCard
+                  <TaskBriefCard
                     brief={brief}
-                    enableNavigation={false}
                     key={key}
                     onAfterAddComment={refreshActiveTask}
+                    onAfterDelete={refreshActiveTask}
                     onAfterResolve={refreshActiveTask}
                   />
                 );
@@ -185,7 +188,6 @@ const TaskActivities = memo(() => {
               style={{ marginTop: 8 }}
             />
           )}
-          {activeTaskId && <CommentInput taskId={activeTaskId} />}
         </Flexbox>
       </AccordionItem>
     </Accordion>

@@ -1,16 +1,17 @@
 import { DEFAULT_AVATAR, INBOX_SESSION_ID } from '@lobechat/const';
-import { Avatar, Block, Flexbox, Text } from '@lobehub/ui';
+import { ActionIcon, Avatar, Block, Flexbox, Icon, Text } from '@lobehub/ui';
+import { Divider } from 'antd';
 import { cssVar } from 'antd-style';
-import { memo } from 'react';
+import { Check, ChevronDownIcon, ChevronUpIcon } from 'lucide-react';
+import { memo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
 import { DEFAULT_INBOX_AVATAR } from '@/const/meta';
 import Time from '@/routes/(main)/home/features/components/Time';
-import { useAgentStore } from '@/store/agent';
-import { builtinAgentSelectors } from '@/store/agent/selectors';
 
 import BriefCardActions from './BriefCardActions';
+import BriefCardArtifacts from './BriefCardArtifacts';
 import BriefCardSummary from './BriefCardSummary';
 import BriefIcon from './BriefIcon';
 import { styles } from './style';
@@ -54,11 +55,12 @@ interface BriefCardProps {
 const BriefCard = memo<BriefCardProps>(
   ({ brief, enableNavigation = true, onAfterResolve, onAfterAddComment }) => {
     const navigate = useNavigate();
-    const activeAgentId = useAgentStore((s) => s.activeAgentId);
-    const inboxAgentId = useAgentStore(builtinAgentSelectors.inboxAgentId);
+    const { t } = useTranslation('home');
+    const isResolved = Boolean(brief.resolvedAction);
+    const [expanded, setExpanded] = useState(false);
+    const showFull = !isResolved || expanded;
 
-    const targetAgentId = brief.agents[0]?.id || activeAgentId || inboxAgentId;
-    const canNavigate = enableNavigation && Boolean(brief.taskId && targetAgentId);
+    const canNavigate = enableNavigation && Boolean(brief.taskId);
 
     return (
       <Block
@@ -74,11 +76,7 @@ const BriefCard = memo<BriefCardProps>(
           className={canNavigate ? styles.clickableHeader : undefined}
           gap={16}
           justify={'space-between'}
-          onClick={
-            canNavigate
-              ? () => navigate(`/agent/${targetAgentId}/tasks/${brief.taskId}`)
-              : undefined
-          }
+          onClick={canNavigate ? () => navigate(`/task/${brief.taskId}`) : undefined}
         >
           <Flexbox horizontal align={'center'} gap={8} style={{ overflow: 'hidden' }}>
             <BriefIcon type={brief.type} />
@@ -87,18 +85,45 @@ const BriefCard = memo<BriefCardProps>(
             </Text>
             <Time date={brief.createdAt} />
           </Flexbox>
-          {brief.agents.length > 0 && <AgentAvatars agents={brief.agents} />}
+          <Flexbox horizontal align={'center'} gap={8}>
+            {isResolved && !expanded && (
+              <Flexbox horizontal align={'center'} gap={4}>
+                <Icon color={cssVar.colorTextQuaternary} icon={Check} size={14} />
+                <Text className={styles.resolvedTag}>{t('brief.resolved')}</Text>
+              </Flexbox>
+            )}
+            {brief.agents.length > 0 && <AgentAvatars agents={brief.agents} />}
+            {isResolved && (
+              <ActionIcon
+                icon={expanded ? ChevronUpIcon : ChevronDownIcon}
+                size={'small'}
+                title={expanded ? t('brief.collapse') : t('brief.expandAll')}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setExpanded((v) => !v);
+                }}
+              />
+            )}
+          </Flexbox>
         </Flexbox>
-        <BriefCardSummary summary={brief.summary} />
-        <BriefCardActions
-          actions={brief.actions}
-          briefId={brief.id}
-          briefType={brief.type}
-          resolvedAction={brief.resolvedAction}
-          taskId={brief.taskId}
-          onAfterAddComment={onAfterAddComment}
-          onAfterResolve={onAfterResolve}
-        />
+        {showFull && (
+          <>
+            <Divider dashed style={{ marginBlock: 0 }} />
+            <BriefCardSummary summary={brief.summary} />
+            <BriefCardArtifacts artifacts={brief.artifacts} />
+            <BriefCardActions
+              actions={brief.actions}
+              briefId={brief.id}
+              briefType={brief.type}
+              resolvedAction={brief.resolvedAction}
+              taskId={brief.taskId}
+              taskStatus={brief.taskStatus}
+              topicId={brief.topicId}
+              onAfterAddComment={onAfterAddComment}
+              onAfterResolve={onAfterResolve}
+            />
+          </>
+        )}
       </Block>
     );
   },
