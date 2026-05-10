@@ -106,6 +106,7 @@ export const getServerGlobalConfig = async () => {
     image: cleanObject({
       defaultImageNum: imageEnv.AI_IMAGE_DEFAULT_IMAGE_NUM,
     }),
+    isQStashConfigured: appEnv.isQStashConfigured,
     memory: {
       userMemory: cleanObject(getPublicMemoryExtractionConfig()),
     },
