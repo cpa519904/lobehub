@@ -1,11 +1,23 @@
-import { describe, expect, it, vi } from 'vitest';
+import type { AgentStreamEvent } from '@lobechat/agent-gateway-client';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { AgentStreamEvent } from '@/libs/agent-stream';
+import { messageService } from '@/services/message';
+import { emitClientAgentSignalSourceEvent } from '@/store/chat/slices/aiChat/actions/agentSignalBridge';
+import { notifyDesktopHumanApprovalRequired } from '@/store/chat/utils/desktopNotification';
 
 import { createGatewayEventHandler } from '../gatewayEventHandler';
 
 vi.mock('@/services/message', () => ({
-  messageService: { getMessages: vi.fn().mockResolvedValue([]) },
+  messageService: {
+    getMessages: vi.fn().mockResolvedValue([]),
+    updateMessageError: vi.fn().mockResolvedValue({ success: true }),
+  },
+}));
+vi.mock('@/store/chat/utils/desktopNotification', () => ({
+  notifyDesktopHumanApprovalRequired: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('@/store/chat/slices/aiChat/actions/agentSignalBridge', () => ({
+  emitClientAgentSignalSourceEvent: vi.fn().mockResolvedValue(undefined),
 }));
 
 // ─── Test Helpers ───
@@ -15,19 +27,25 @@ function createMockStore() {
     associateMessageWithOperation: vi.fn(),
     completeOperation: vi.fn(),
     internal_dispatchMessage: vi.fn(),
+    internal_executeClientTool: vi.fn().mockResolvedValue(undefined),
     internal_toggleToolCallingStreaming: vi.fn(),
+    markUnreadCompleted: vi.fn(),
+    operations: {
+      'op-1': { context: { agentId: 'agent-1', scope: 'session', topicId: 'topic-1' } },
+    } as Record<string, any>,
     replaceMessages: vi.fn(),
   };
 }
 
 function createHandler(
   store: ReturnType<typeof createMockStore>,
-  overrides?: { assistantMessageId?: string },
+  overrides?: { assistantMessageId?: string; gatewayOperationId?: string },
 ) {
   const get = vi.fn(() => store) as any;
   return createGatewayEventHandler(get, {
     assistantMessageId: overrides?.assistantMessageId ?? 'msg-initial',
     context: { agentId: 'agent-1', scope: 'session', topicId: 'topic-1' } as any,
+    gatewayOperationId: overrides?.gatewayOperationId,
     operationId: 'op-1',
   });
 }
@@ -46,6 +64,10 @@ const flush = async () => {
 // ─── Tests ───
 
 describe('createGatewayEventHandler', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   describe('stream_start', () => {
     it('should associate new message with operation', async () => {
       const store = createMockStore();
@@ -56,6 +78,15 @@ describe('createGatewayEventHandler', () => {
 
       expect(store.associateMessageWithOperation).toHaveBeenCalledWith('msg-step2', 'op-1');
       expect(store.replaceMessages).toHaveBeenCalled();
+      expect(emitClientAgentSignalSourceEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            assistantMessageId: 'msg-step2',
+            operationId: 'op-1',
+          }),
+          sourceType: 'client.gateway.stream_start',
+        }),
+      );
     });
 
     it('should keep current ID if event data has no assistantMessage', async () => {
@@ -68,6 +99,30 @@ describe('createGatewayEventHandler', () => {
       // No new message to associate, but fetch still happens
       expect(store.associateMessageWithOperation).not.toHaveBeenCalled();
       expect(store.replaceMessages).toHaveBeenCalled();
+    });
+
+    it('should resolve the new assistant from DB on hetero newStep when the event has no assistantMessage id', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+
+      vi.mocked(messageService.getMessages).mockResolvedValueOnce([
+        { id: 'msg-initial', role: 'assistant' } as any,
+        { id: 'tool-1', role: 'tool' } as any,
+        { id: 'msg-step2', role: 'assistant' } as any,
+      ]);
+
+      handler(makeEvent('stream_start', { newStep: true }));
+      handler(makeEvent('stream_chunk', { chunkType: 'text', content: 'world' }));
+      await flush();
+
+      expect(store.associateMessageWithOperation).toHaveBeenCalledWith('msg-step2', 'op-1');
+      expect(store.internal_dispatchMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          id: 'msg-step2',
+          value: { content: 'world' },
+        }),
+        { operationId: 'op-1' },
+      );
     });
 
     it('should reset accumulators on each stream_start', async () => {
@@ -197,6 +252,95 @@ describe('createGatewayEventHandler', () => {
     });
   });
 
+  describe('step_start', () => {
+    it('should notify desktop when human approval is required', () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+
+      handler(
+        makeEvent('step_start', {
+          pendingToolsCalling: [{ id: 'tool-1' }],
+          phase: 'human_approval',
+          requiresApproval: true,
+        }),
+      );
+
+      expect(notifyDesktopHumanApprovalRequired).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.objectContaining({
+          agentId: 'agent-1',
+          topicId: 'topic-1',
+        }),
+      );
+    });
+  });
+
+  describe('tool_execute', () => {
+    const toolExecuteData = {
+      apiName: 'readFile',
+      arguments: '{"path":"/tmp/a.txt"}',
+      executionTimeoutMs: 60_000,
+      identifier: 'local-system',
+      toolCallId: 'call_1',
+    };
+
+    it('forwards the payload to internal_executeClientTool with operationId', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+
+      handler(makeEvent('tool_execute', toolExecuteData));
+      await flush();
+
+      expect(store.internal_executeClientTool).toHaveBeenCalledWith(toolExecuteData, {
+        operationId: 'op-1',
+      });
+    });
+
+    it('uses gatewayOperationId (WS key) when distinct from local operationId', async () => {
+      // Locally the handler tracks `op-1` (used for message dispatch), but
+      // the Agent Gateway WS is keyed on the server-side id `gw-op-server`.
+      // The action must receive the latter so it can look up the live
+      // AgentStreamClient in `gatewayConnections` and reply with tool_result.
+      const store = createMockStore();
+      const handler = createHandler(store, { gatewayOperationId: 'gw-op-server' });
+
+      handler(makeEvent('tool_execute', toolExecuteData));
+      await flush();
+
+      expect(store.internal_executeClientTool).toHaveBeenCalledWith(toolExecuteData, {
+        operationId: 'gw-op-server',
+      });
+    });
+
+    it('is fire-and-forget — does not block the event pipeline', async () => {
+      const store = createMockStore();
+      // Simulate a slow tool execution that never resolves
+      store.internal_executeClientTool.mockImplementation(() => new Promise(() => {}));
+      const handler = createHandler(store);
+
+      handler(makeEvent('tool_execute', toolExecuteData));
+      // If the handler awaited the action, this subsequent stream_chunk would
+      // be queued behind the pending promise forever. We assert it still runs.
+      handler(makeEvent('stream_chunk', { chunkType: 'text', content: 'hi' }));
+      await flush();
+
+      expect(store.internal_dispatchMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ value: { content: 'hi' } }),
+        expect.any(Object),
+      );
+    });
+
+    it('ignores tool_execute events without data', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+
+      handler(makeEvent('tool_execute'));
+      await flush();
+
+      expect(store.internal_executeClientTool).not.toHaveBeenCalled();
+    });
+  });
+
   describe('tool_end', () => {
     it('should refresh messages to pull tool results', async () => {
       const store = createMockStore();
@@ -242,6 +386,25 @@ describe('createGatewayEventHandler', () => {
       expect(store.completeOperation).toHaveBeenCalledWith('op-1');
       expect(store.replaceMessages).toHaveBeenCalled();
     });
+
+    it('should emit runtime end signal with the current assistant message id', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+
+      handler(makeEvent('stream_start', { assistantMessage: { id: 'msg-step2' } }));
+      handler(makeEvent('agent_runtime_end'));
+      await flush();
+
+      expect(emitClientAgentSignalSourceEvent).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            assistantMessageId: 'msg-step2',
+            operationId: 'op-1',
+          }),
+          sourceType: 'client.gateway.runtime_end',
+        }),
+      );
+    });
   });
 
   describe('error', () => {
@@ -257,6 +420,20 @@ describe('createGatewayEventHandler', () => {
         undefined,
       );
       expect(store.completeOperation).toHaveBeenCalledWith('op-1');
+      expect(messageService.updateMessageError).toHaveBeenCalledWith(
+        'msg-initial',
+        {
+          body: { message: 'Something went wrong' },
+          message: 'Something went wrong',
+          type: 'AgentRuntimeError',
+        },
+        {
+          agentId: 'agent-1',
+          groupId: undefined,
+          threadId: undefined,
+          topicId: 'topic-1',
+        },
+      );
 
       // Should dispatch inline error immediately
       expect(store.internal_dispatchMessage).toHaveBeenCalledWith(
@@ -264,13 +441,17 @@ describe('createGatewayEventHandler', () => {
           id: 'msg-initial',
           type: 'updateMessage',
           value: {
-            error: { body: { message: 'Something went wrong' }, type: 'AgentRuntimeError' },
+            error: {
+              body: { message: 'Something went wrong' },
+              message: 'Something went wrong',
+              type: 'AgentRuntimeError',
+            },
           },
         },
         { operationId: 'op-1' },
       );
 
-      // Should also fetch from DB
+      // Should also refresh messages
       expect(store.replaceMessages).toHaveBeenCalled();
     });
 
@@ -287,6 +468,20 @@ describe('createGatewayEventHandler', () => {
         undefined,
       );
       expect(store.completeOperation).toHaveBeenCalledWith('op-1');
+      expect(messageService.updateMessageError).toHaveBeenCalledWith(
+        'msg-step2',
+        {
+          body: { message: 'Timeout' },
+          message: 'Timeout',
+          type: 'AgentRuntimeError',
+        },
+        {
+          agentId: 'agent-1',
+          groupId: undefined,
+          threadId: undefined,
+          topicId: 'topic-1',
+        },
+      );
 
       // Should dispatch inline error with the switched message ID
       expect(store.internal_dispatchMessage).toHaveBeenCalledWith(
@@ -294,6 +489,7 @@ describe('createGatewayEventHandler', () => {
           id: 'msg-step2',
           value: expect.objectContaining({
             error: expect.objectContaining({
+              message: 'Timeout',
               body: { message: 'Timeout' },
             }),
           }),
@@ -301,6 +497,104 @@ describe('createGatewayEventHandler', () => {
         { operationId: 'op-1' },
       );
       expect(store.replaceMessages).toHaveBeenCalled();
+    });
+
+    it('should preserve structured heterogeneous agent error payloads', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+
+      handler(
+        makeEvent('error', {
+          body: {
+            agentType: 'codex',
+            code: 'cli_not_found',
+            docsUrl: 'https://github.com/openai/codex',
+            installCommands: ['npm install -g @openai/codex'],
+            message: 'Codex CLI was not found',
+          },
+          message: 'Codex CLI was not found',
+          type: 'AgentRuntimeError',
+        }),
+      );
+      await flush();
+
+      expect(messageService.updateMessageError).toHaveBeenCalledWith(
+        'msg-initial',
+        {
+          body: {
+            agentType: 'codex',
+            code: 'cli_not_found',
+            docsUrl: 'https://github.com/openai/codex',
+            installCommands: ['npm install -g @openai/codex'],
+            message: 'Codex CLI was not found',
+          },
+          message: 'Codex CLI was not found',
+          type: 'AgentRuntimeError',
+        },
+        expect.any(Object),
+      );
+      expect(store.internal_dispatchMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          value: {
+            error: {
+              body: {
+                agentType: 'codex',
+                code: 'cli_not_found',
+                docsUrl: 'https://github.com/openai/codex',
+                installCommands: ['npm install -g @openai/codex'],
+                message: 'Codex CLI was not found',
+              },
+              message: 'Codex CLI was not found',
+              type: 'AgentRuntimeError',
+            },
+          },
+        }),
+        { operationId: 'op-1' },
+      );
+    });
+
+    it('should prefer updateMessageError returned messages over an extra refetch', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+      const persistedMessages = [{ id: 'msg-initial', role: 'assistant' }];
+
+      vi.mocked(messageService.updateMessageError).mockResolvedValueOnce({
+        messages: persistedMessages as any,
+        success: true,
+      });
+
+      handler(makeEvent('error', { message: 'Something went wrong' }));
+      await flush();
+
+      expect(store.replaceMessages).toHaveBeenCalledWith(persistedMessages, {
+        context: { agentId: 'agent-1', scope: 'session', topicId: 'topic-1' },
+      });
+      expect(messageService.getMessages).not.toHaveBeenCalled();
+    });
+
+    it('should ignore late events after an error so the inline error is not overwritten', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store);
+      const persistedMessages = [{ id: 'msg-initial', role: 'assistant' }];
+
+      vi.mocked(messageService.updateMessageError).mockResolvedValueOnce({
+        messages: persistedMessages as any,
+        success: true,
+      });
+
+      handler(makeEvent('error', { message: 'Something went wrong' }));
+      handler(makeEvent('tool_end', { isSuccess: true }));
+      handler(makeEvent('stream_chunk', { chunkType: 'text', content: 'late chunk' }));
+      await flush();
+
+      expect(messageService.getMessages).not.toHaveBeenCalled();
+      expect(store.internal_dispatchMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          value: { content: 'late chunk' },
+        }),
+        expect.any(Object),
+      );
+      expect(store.replaceMessages).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -387,6 +681,49 @@ describe('createGatewayEventHandler', () => {
       handler(makeEvent('agent_runtime_end'));
       await flush();
       expect(store.completeOperation).toHaveBeenCalledWith('op-1');
+    });
+  });
+
+  describe('step transition timing (orphan tool regression)', () => {
+    /**
+     * Verifies that after the executor fix, tools_calling events at step
+     * boundaries arrive AFTER stream_start (correct order).
+     *
+     * Previously, the executor forwarded stream_chunk(tools_calling) sync
+     * while stream_start was deferred via persistQueue — handler dispatched
+     * tools to the OLD assistant. The fix defers all events during step
+     * transition through persistQueue, guaranteeing correct ordering.
+     */
+    it('should dispatch new-step tools to the NEW assistant when events arrive in correct order', async () => {
+      const store = createMockStore();
+      const handler = createHandler(store, { assistantMessageId: 'ast-old' });
+
+      // Step 1 init
+      handler(makeEvent('stream_start', {}));
+      await flush();
+
+      handler(makeEvent('stream_end'));
+      await flush();
+      vi.clearAllMocks();
+
+      // ── Step boundary: executor now guarantees stream_start arrives FIRST ──
+      handler(makeEvent('stream_start', { assistantMessage: { id: 'ast-new' } }));
+      await flush();
+
+      handler(
+        makeEvent('stream_chunk', {
+          chunkType: 'tools_calling',
+          toolsCalling: [{ id: 'toolu_new' }],
+        }),
+      );
+      await flush();
+
+      // ── Assert: tools dispatched to the NEW assistant ──
+      const toolsDispatch = store.internal_dispatchMessage.mock.calls.find(
+        ([action]: any) => action.value?.tools,
+      );
+      expect(toolsDispatch).toBeDefined();
+      expect(toolsDispatch![0].id).toBe('ast-new');
     });
   });
 });

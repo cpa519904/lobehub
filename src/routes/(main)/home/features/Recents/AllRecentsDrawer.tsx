@@ -2,7 +2,7 @@
 
 import { Empty, Flexbox, SearchBar } from '@lobehub/ui';
 import { SearchIcon } from 'lucide-react';
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 
@@ -10,6 +10,7 @@ import SkeletonList from '@/features/NavPanel/components/SkeletonList';
 import SideBarDrawer from '@/features/NavPanel/SideBarDrawer';
 import { useClientDataSWR } from '@/libs/swr';
 import { recentService } from '@/services/recent';
+import { ALL_RECENTS_DRAWER_SWR_PREFIX } from '@/store/home/slices/recent/action';
 
 import RecentListItem from './Item';
 
@@ -22,8 +23,9 @@ const AllRecentsDrawer = memo<AllRecentsDrawerProps>(({ open, onClose }) => {
   const { t } = useTranslation('common');
   const [searchKeyword, setSearchKeyword] = useState('');
 
-  const { data: recents, isLoading } = useClientDataSWR(open ? ['allRecents', open] : null, () =>
-    recentService.getAll(50),
+  const { data: recents, isLoading } = useClientDataSWR(
+    open ? [ALL_RECENTS_DRAWER_SWR_PREFIX, open] : null,
+    () => recentService.getAll(50),
   );
 
   const filteredRecents = useMemo(() => {
@@ -32,6 +34,14 @@ const AllRecentsDrawer = memo<AllRecentsDrawerProps>(({ open, onClose }) => {
     if (!keyword) return recents;
     return recents.filter((item) => item.title.toLowerCase().includes(keyword));
   }, [recents, searchKeyword]);
+
+  const getRecentRoute = useCallback((item: (typeof filteredRecents)[number]) => {
+    if (item.type !== 'task') return item.routePath;
+    const taskId = item.id;
+    if (!taskId) return item.routePath;
+
+    return `/task/${taskId}`;
+  }, []);
 
   return (
     <SideBarDrawer
@@ -66,7 +76,7 @@ const AllRecentsDrawer = memo<AllRecentsDrawerProps>(({ open, onClose }) => {
             <Link
               key={`${item.type}-${item.id}`}
               style={{ color: 'inherit', textDecoration: 'none' }}
-              to={item.routePath}
+              to={getRecentRoute(item)}
             >
               <RecentListItem {...item} />
             </Link>

@@ -1,11 +1,18 @@
 import { LobeActivatorIdentifier } from '@lobechat/builtin-tool-activator';
 import { AgentBuilderIdentifier } from '@lobechat/builtin-tool-agent-builder';
 import { AgentManagementIdentifier } from '@lobechat/builtin-tool-agent-management';
-import { CredsIdentifier, type CredSummary, generateCredsList } from '@lobechat/builtin-tool-creds';
+import {
+  CredsIdentifier,
+  type CredSummary,
+  generateCredsList,
+  generateKlavisServicesList,
+  type KlavisServiceSummary,
+} from '@lobechat/builtin-tool-creds';
 import { GroupAgentBuilderIdentifier } from '@lobechat/builtin-tool-group-agent-builder';
 import { GTDIdentifier } from '@lobechat/builtin-tool-gtd';
+import { PageAgentIdentifier } from '@lobechat/builtin-tool-page-agent';
 import { WebOnboardingIdentifier } from '@lobechat/builtin-tool-web-onboarding';
-import { isDesktop, KLAVIS_SERVER_TYPES, LOBEHUB_SKILL_PROVIDERS } from '@lobechat/const';
+import { KLAVIS_SERVER_TYPES, LOBEHUB_SKILL_PROVIDERS } from '@lobechat/const';
 import type {
   AgentBuilderContext,
   AgentContextDocument,
@@ -48,6 +55,7 @@ import {
   lobehubSkillStoreSelectors,
   toolSelectors,
 } from '@/store/tool/selectors';
+import { KlavisServerStatus } from '@/store/tool/slices/klavisStore';
 
 import { isCanUseVideo, isCanUseVision } from '../helper';
 import { combineUserMemoryData, resolveTopicMemories, resolveUserPersona } from './memoryManager';
@@ -377,6 +385,39 @@ export const contextEngineering = async ({
     }
   }
 
+  // Build Klavis services list for creds context
+  // Shows which Klavis services are connected (authorized) and which are available to connect
+  let klavisServicesList = '';
+
+  const isKlavisEnabled =
+    typeof window !== 'undefined' &&
+    window.global_serverConfigStore?.getState()?.serverConfig?.enableKlavis;
+
+  if (isCredsEnabled && isKlavisEnabled) {
+    try {
+      const toolState = getToolStoreState();
+      const allKlavisServers = klavisStoreSelectors.getServers(toolState);
+
+      const connected: KlavisServiceSummary[] = allKlavisServers
+        .filter((s) => s.status === KlavisServerStatus.CONNECTED)
+        .map((s) => ({ identifier: s.identifier, name: s.serverName }));
+
+      const connectedIds = new Set(connected.map((s) => s.identifier));
+      const available: KlavisServiceSummary[] = KLAVIS_SERVER_TYPES.filter(
+        (t) => !connectedIds.has(t.identifier),
+      ).map((t) => ({ identifier: t.identifier, name: t.label }));
+
+      klavisServicesList = generateKlavisServicesList(connected, available);
+      log(
+        'Klavis services context resolved: connected=%d, available=%d',
+        connected.length,
+        available.length,
+      );
+    } catch (error) {
+      log('Failed to resolve Klavis services context:', error);
+    }
+  }
+
   const userMemoryConfig =
     enableUserMemories && userMemoryData
       ? {
@@ -440,6 +481,12 @@ export const contextEngineering = async ({
       agentManagementContext = {
         availableAgents,
         availableAgentsHasMore: hasMoreAgents,
+        ...(agentId && {
+          currentAgent: {
+            id: agentId,
+            title: agentSelectors.getAgentMetaById(agentId)(agentStoreState)?.title ?? undefined,
+          },
+        }),
       };
       log('availableAgents fetched: %d agents (hasMore=%s)', availableAgents.length, hasMoreAgents);
     } catch (error) {
@@ -574,40 +621,15 @@ export const contextEngineering = async ({
     },
   );
 
-  // Build onboarding context if this is the web-onboarding agent
+  // Build onboarding context if this is the web-onboarding agent.
+  // Single combined trpc call — server runs state/soul/persona DB queries in parallel.
   let onboardingContext: OnboardingContext | undefined;
   const isOnboardingAgent = tools?.includes(WebOnboardingIdentifier);
   if (isOnboardingAgent) {
     try {
       const { userService } = await import('@/services/user');
-      const { formatWebOnboardingStateMessage } =
-        await import('@lobechat/builtin-tool-web-onboarding/utils');
-      const state = await userService.getOnboardingState();
-      const phaseGuidance = formatWebOnboardingStateMessage(state);
-
-      // Fetch SOUL.md and persona documents via raw DB access to avoid placeholder text
-      let soulContent: string | null = null;
-      let personaContent: string | null = null;
-      try {
-        const soulDoc = await userService.readOnboardingDocument('soul');
-        // Only inject real content, not empty-state placeholder messages
-        if (soulDoc?.id && soulDoc.content) {
-          soulContent = soulDoc.content;
-        }
-      } catch {
-        // Ignore — document may not exist yet
-      }
-      try {
-        const personaDoc = await userService.readOnboardingDocument('persona');
-        if (personaDoc?.id && personaDoc.content) {
-          personaContent = personaDoc.content;
-        }
-      } catch {
-        // Ignore — document may not exist yet
-      }
-
-      onboardingContext = { personaContent, phaseGuidance, soulContent };
-      log('Built onboarding context, phase: %s', state.phase);
+      onboardingContext = await userService.getOnboardingAgentContext();
+      log('Built onboarding context');
     } catch (error) {
       log('Failed to build onboarding context: %O', error);
     }
@@ -631,7 +653,7 @@ export const contextEngineering = async ({
     },
 
     // File context configuration
-    fileContext: { enabled: true, includeFileUrl: !isDesktop },
+    fileContext: { enabled: true, includeFileUrl: false },
 
     // Knowledge injection
     knowledge: {
@@ -655,9 +677,20 @@ export const contextEngineering = async ({
     selectedSkills: initialContext?.selectedSkills,
     selectedTools: initialContext?.selectedTools,
 
-    // Skills configuration — expose all installed skills so the AI can discover and activate them
+    // Skills configuration
+    // In auto mode: expose all installed skills so the AI can discover and activate them
+    // In manual mode: only expose user-selected skills (filtered by pluginIds)
     skillsConfig: {
-      enabledSkills: plugins ? resolveClientSkills(plugins).skills : undefined,
+      enabledSkills: plugins
+        ? (() => {
+            const skillSet = resolveClientSkills(plugins);
+            if (!isInAutoSkillMode) {
+              const selectedIds = new Set(plugins);
+              return skillSet.skills.filter((s) => selectedIds.has(s.identifier));
+            }
+            return skillSet.skills;
+          })()
+        : undefined,
     },
 
     // Tool Discovery configuration
@@ -665,6 +698,9 @@ export const contextEngineering = async ({
 
     // Tools configuration
     toolsConfig: {
+      disabledToolIdentifiers: tools?.includes(PageAgentIdentifier)
+        ? undefined
+        : [PageAgentIdentifier],
       manifests,
       tools,
     },
@@ -677,6 +713,8 @@ export const contextEngineering = async ({
       ...VARIABLE_GENERATORS,
       // NOTICE: required by builtin-tool-creds/src/systemRole.ts
       CREDS_LIST: () => (credsList ? generateCredsList(credsList) : ''),
+      // NOTICE: required by builtin-tool-creds/src/systemRole.ts (Klavis integrations)
+      KLAVIS_SERVICES_LIST: () => klavisServicesList,
       // NOTICE(@nekomeowww): required by builtin-tool-memory/src/systemRole.ts
       memory_effort: () => (userMemoryConfig ? (memoryContext?.effort ?? '') : ''),
       // Current agent + topic identity — referenced by the LobeHub builtin

@@ -7,6 +7,7 @@ import type {
 import { AgentRuntime, findInMessages, GeneralChatAgent } from '@lobechat/agent-runtime';
 import type { ISnapshotStore } from '@lobechat/agent-tracing';
 import { dynamicInterventionAudits } from '@lobechat/builtin-tools/dynamicInterventionAudits';
+import { getModelPropertyWithFallback } from '@lobechat/model-runtime';
 import { AgentRuntimeErrorType, ChatErrorType, type ChatMessageError } from '@lobechat/types';
 import debug from 'debug';
 import urlJoin from 'url-join';
@@ -19,6 +20,8 @@ import { AgentRuntimeCoordinator, createStreamEventManager } from '@/server/modu
 import { type RuntimeExecutorContext } from '@/server/modules/AgentRuntime/RuntimeExecutors';
 import { createRuntimeExecutors } from '@/server/modules/AgentRuntime/RuntimeExecutors';
 import { type IStreamEventManager } from '@/server/modules/AgentRuntime/types';
+import { emitAgentSignalSourceEvent } from '@/server/services/agentSignal';
+import { toAgentSignalTraceEvents } from '@/server/services/agentSignal/observability/traceEvents';
 import { mcpService } from '@/server/services/mcp';
 import { QueueService } from '@/server/services/queue';
 import { LocalQueueServiceImpl } from '@/server/services/queue/impls';
@@ -27,6 +30,7 @@ import { BuiltinToolsExecutor } from '@/server/services/toolExecution/builtin';
 
 import { isAbortError, throwIfAborted } from './abort';
 import { hookDispatcher } from './hooks';
+import { OperationTraceRecorder } from './OperationTraceRecorder';
 import {
   type AgentExecutionParams,
   type AgentExecutionResult,
@@ -84,6 +88,19 @@ function formatErrorForState(error: unknown): ChatMessageError {
   };
 }
 
+const toAgentSignalSnapshotEvents = (
+  emission: Awaited<ReturnType<typeof emitAgentSignalSourceEvent>> | undefined,
+) => {
+  if (!emission || emission.deduped) return [];
+
+  return toAgentSignalTraceEvents({
+    actions: emission.orchestration.actions,
+    results: emission.orchestration.results,
+    signals: emission.orchestration.emittedSignals,
+    source: emission.source,
+  });
+};
+
 export interface AgentRuntimeServiceOptions {
   /**
    * Custom agent factory. When provided, this function is called instead of
@@ -137,7 +154,7 @@ export class AgentRuntimeService {
   private coordinator: AgentRuntimeCoordinator;
   private streamManager: IStreamEventManager;
   private queueService: QueueService | null;
-  private snapshotStore: ISnapshotStore | null;
+  private traceRecorder: OperationTraceRecorder;
   private toolExecutionService: ToolExecutionService;
   private get baseURL() {
     const baseUrl = process.env.AGENT_RUNTIME_BASE_URL || appEnv.APP_URL || 'http://localhost:3010';
@@ -160,7 +177,9 @@ export class AgentRuntimeService {
     });
     this.queueService =
       options?.queueService === null ? null : (options?.queueService ?? new QueueService());
-    this.snapshotStore = options?.snapshotStore ?? this.createDefaultSnapshotStore();
+    this.traceRecorder = new OperationTraceRecorder(
+      options?.snapshotStore ?? this.createDefaultSnapshotStore(),
+    );
     this.agentFactory = options?.agentFactory;
     this.serverDB = db;
     this.userId = userId;
@@ -243,7 +262,9 @@ export class AgentRuntimeService {
       userInterventionConfig,
       queueRetries,
       queueRetryDelay,
+      botContext,
       botPlatformContext,
+      deviceAccessPolicy,
       discordContext,
       evalContext,
       maxSteps,
@@ -288,7 +309,9 @@ export class AgentRuntimeService {
         metadata: {
           activeDeviceId,
           agentConfig,
+          botContext,
           botPlatformContext,
+          deviceAccessPolicy,
           deviceSystemInfo,
           discordContext,
           evalContext,
@@ -312,6 +335,7 @@ export class AgentRuntimeService {
         status: 'idle',
         stepCount: initialStepCount,
         // Backward-compat: resolved tool fields read by RuntimeExecutors
+        toolExecutorMap: operationToolSet.executorMap,
         toolManifestMap: operationToolSet.manifestMap,
         toolSourceMap: operationToolSet.sourceMap,
         tools: operationToolSet.tools,
@@ -413,6 +437,8 @@ export class AgentRuntimeService {
       humanInput,
       approvedToolCall,
       rejectionReason,
+      rejectAndContinue,
+      toolMessageId,
       externalRetryCount = 0,
     } = params;
 
@@ -431,6 +457,12 @@ export class AgentRuntimeService {
         success: false,
       };
     }
+
+    // Hoisted so the error-path snapshot finalize can record an
+    // approximate startedAt for the failing step. The inner `startAt` at the
+    // runtime.step() call site stays as the authoritative start for the
+    // success path.
+    const stepStartAt = Date.now();
 
     try {
       log('[%s][%d] Start step executing...', operationId, stepIndex);
@@ -486,6 +518,8 @@ export class AgentRuntimeService {
 
         const reason = this.determineCompletionReason(agentState);
 
+        await this.emitCompletionSignalEvents(operationId, agentState, reason);
+
         // Dispatch completion hooks so consumers (e.g., bot local-mode promise) can finalize
         await this.dispatchCompletionHooks(operationId, agentState, reason);
 
@@ -497,9 +531,32 @@ export class AgentRuntimeService {
         };
       }
 
+      let beforeStepSignalEvents: Array<{ [key: string]: unknown; type: string }> = [];
+
       // Dispatch beforeStep hooks
       try {
         const beforeStepMetadata = agentState?.metadata || {};
+        const beforeStepSignalEmission = await emitAgentSignalSourceEvent(
+          {
+            payload: {
+              agentId: beforeStepMetadata?.agentId,
+              operationId,
+              serializedContext: undefined,
+              stepIndex,
+              topicId: beforeStepMetadata?.topicId,
+              turnCount: agentState?.stepCount || 0,
+            },
+            sourceId: `${operationId}:before:${stepIndex}`,
+            sourceType: 'runtime.before_step',
+          },
+          {
+            agentId: beforeStepMetadata?.agentId,
+            db: this.serverDB,
+            userId: beforeStepMetadata?.userId || this.userId,
+          },
+          { ignoreError: true },
+        );
+        beforeStepSignalEvents = toAgentSignalSnapshotEvents(beforeStepSignalEmission);
         await hookDispatcher.dispatch(
           operationId,
           'beforeStep',
@@ -534,7 +591,9 @@ export class AgentRuntimeService {
         const interventionResult = await this.handleHumanIntervention(runtime, currentState, {
           approvedToolCall,
           humanInput,
+          rejectAndContinue,
           rejectionReason,
+          toolMessageId,
         });
         currentState = interventionResult.newState;
         currentContext = interventionResult.nextContext;
@@ -757,6 +816,8 @@ export class AgentRuntimeService {
         totalTokens: totalTokensNum,
       };
 
+      let afterStepSignalEvents: Array<{ [key: string]: unknown; type: string }> = [];
+
       // Dispatch afterStep hooks (enriched with step presentation + tracking data)
       try {
         const metadata = stepResult.newState?.metadata || {};
@@ -765,6 +826,30 @@ export class AgentRuntimeService {
           ? Date.now() - new Date(stepResult.newState.createdAt).getTime()
           : undefined;
         const stepLabel = metadata?._stepLabel;
+
+        afterStepSignalEvents = toAgentSignalSnapshotEvents(
+          await emitAgentSignalSourceEvent(
+            {
+              payload: {
+                agentId: metadata?.agentId,
+                operationId,
+                serializedContext: undefined,
+                stepIndex,
+                topicId: metadata?.topicId,
+                turnCount: stepResult.newState?.stepCount || 0,
+              },
+              sourceId: `${operationId}:after:${stepIndex}`,
+              sourceType: 'runtime.after_step',
+            },
+            {
+              agentId: metadata?.agentId,
+              db: this.serverDB,
+              userId: metadata?.userId || this.userId,
+            },
+            { ignoreError: true },
+          ),
+        );
+
         await hookDispatcher.dispatch(
           operationId,
           'afterStep',
@@ -804,109 +889,17 @@ export class AgentRuntimeService {
         log('[%s] afterStep hook dispatch error: %O', operationId, hookError);
       }
 
-      // Record step snapshot via injected snapshot store
-      if (this.snapshotStore) {
-        try {
-          const partial = (await this.snapshotStore.loadPartial(operationId)) ?? { steps: [] };
-
-          if (!partial.startedAt) {
-            partial.startedAt = Date.now();
-            partial.model =
-              (agentState?.metadata as any)?.agentConfig?.model ??
-              agentState?.modelRuntimeConfig?.model;
-            partial.provider =
-              (agentState?.metadata as any)?.agentConfig?.provider ??
-              agentState?.modelRuntimeConfig?.provider;
-          }
-
-          if (!partial.steps) partial.steps = [];
-
-          // Incremental diff: only store message delta + baseline at reset points
-          const prevMessages = agentState?.messages ?? [];
-          const afterMessages = stepResult.newState.messages;
-          const isCompression = stepResult.events?.some(
-            (e: any) => e.type === 'compression_complete',
-          );
-          const isBaseline = stepIndex === 0 || isCompression;
-          // Always store only the newly added messages, even for baseline steps
-          const messagesDelta = afterMessages.slice(prevMessages.length);
-
-          // Strip heavy/redundant data from events before persisting to snapshot
-          const snapshotEvents = (stepResult.events as any[])
-            ?.filter((e) => e.type !== 'llm_stream')
-            .map((e) => {
-              if (e.type === 'done' && e.finalState) {
-                // Remove reconstructible fields from finalState:
-                // - messages: from messagesBaseline + messagesDelta chain
-                // - operationToolSet: from toolsetBaseline (step 0)
-                // - toolManifestMap/tools/toolSourceMap: backward-compat copies of operationToolSet
-                const {
-                  messages: _msgs,
-                  operationToolSet: _ots,
-                  toolManifestMap: _tmm,
-                  toolSourceMap: _tsm,
-                  tools: _tools,
-                  // activatedStepTools is kept since it's the cumulative record
-                  ...restState
-                } = e.finalState;
-                return { ...e, finalState: restState };
-              }
-              return e;
-            });
-
-          // Strip toolResults from payload (already in step.toolsResult)
-          let snapshotPayload: unknown = currentContext?.payload;
-          if (
-            snapshotPayload &&
-            typeof snapshotPayload === 'object' &&
-            'toolResults' in snapshotPayload
-          ) {
-            const { toolResults: _tr, ...restPayload } = snapshotPayload as Record<string, unknown>;
-            snapshotPayload = restPayload;
-          }
-
-          // Compute activatedStepTools delta (newly discovered tools in this step)
-          const prevActivated = agentState?.activatedStepTools ?? [];
-          const afterActivated = stepResult.newState.activatedStepTools ?? [];
-          const activatedStepToolsDelta =
-            afterActivated.length > prevActivated.length
-              ? afterActivated.slice(prevActivated.length)
-              : undefined;
-
-          partial.steps.push({
-            activatedStepToolsDelta,
-            completedAt: Date.now(),
-            content: stepPresentationData.content,
-            context: {
-              payload: snapshotPayload,
-              phase: currentContext?.phase ?? 'unknown',
-              stepContext: currentContext?.stepContext,
-            },
-            events: snapshotEvents,
-            externalRetryCount,
-            executionTimeMs: stepPresentationData.executionTimeMs,
-            inputTokens: stepPresentationData.stepInputTokens,
-            isCompressionReset: isCompression || undefined,
-            messagesBaseline: isBaseline ? prevMessages : undefined,
-            messagesDelta,
-            outputTokens: stepPresentationData.stepOutputTokens,
-            reasoning: stepPresentationData.reasoning,
-            startedAt: startAt,
-            stepIndex,
-            stepType: stepPresentationData.stepType,
-            // Store operation-level toolset once at step 0
-            toolsetBaseline: stepIndex === 0 ? agentState?.operationToolSet : undefined,
-            toolsCalling: stepPresentationData.toolsCalling,
-            toolsResult: stepPresentationData.toolsResult,
-            totalCost: stepPresentationData.totalCost,
-            totalTokens: stepPresentationData.totalTokens,
-          });
-
-          await this.snapshotStore.savePartial(operationId, partial);
-        } catch (e) {
-          log('[%s] snapshot step recording failed: %O', operationId, e);
-        }
-      }
+      await this.traceRecorder.appendStep(operationId, {
+        afterStepSignalEvents,
+        agentState,
+        beforeStepSignalEvents,
+        currentContext,
+        externalRetryCount,
+        presentation: stepPresentationData,
+        startedAt: startAt,
+        stepIndex,
+        stepResult,
+      });
 
       // Update step tracking in state metadata for afterStep hooks (cross-step accumulator)
       const hasAfterStepHooks = stepResult.newState.metadata?._hooks?.some(
@@ -964,60 +957,35 @@ export class AgentRuntimeService {
       if (!shouldContinue) {
         const reason = this.determineCompletionReason(stepResult.newState);
 
-        // Dispatch onComplete hooks
+        const completionSignalEvents = await this.emitCompletionSignalEvents(
+          operationId,
+          stepResult.newState,
+          reason,
+        );
+
+        // Dispatch completion hooks
         await this.dispatchCompletionHooks(operationId, stepResult.newState, reason);
 
-        // Finalize tracing snapshot via injected snapshot store
-        if (this.snapshotStore) {
-          try {
-            const partial = await this.snapshotStore.loadPartial(operationId);
-
-            if (partial) {
-              const metadata = agentState?.metadata as any;
-              const snapshot = {
-                agentId: metadata?.agentId,
-                completedAt: Date.now(),
-                completionReason: reason,
-                error: stepResult.newState.error
-                  ? {
-                      message:
-                        this.extractErrorMessage(stepResult.newState.error) ??
-                        JSON.stringify(stepResult.newState.error),
-                      type: String(
-                        stepResult.newState.error.type ??
-                          stepResult.newState.error.errorType ??
-                          'unknown',
-                      ),
-                    }
-                  : undefined,
-                model: partial.model,
-                operationId,
-                provider: partial.provider,
-                retryDelayExpression:
-                  typeof metadata?.queueRetryDelay === 'string'
-                    ? metadata.queueRetryDelay
-                    : undefined,
-                startedAt: partial.startedAt ?? Date.now(),
-                steps: (partial.steps ?? []).sort((a, b) => a.stepIndex - b.stepIndex),
-                totalCost: stepResult.newState.cost?.total ?? 0,
-                totalSteps: stepResult.newState.stepCount,
-                totalTokens: stepResult.newState.usage?.llm?.tokens?.total ?? 0,
-                topicId: metadata?.topicId,
-                traceId: operationId,
-                userId: metadata?.userId,
-                externalRetryCount:
-                  typeof metadata?.externalRetryCount === 'number'
-                    ? metadata.externalRetryCount
-                    : undefined,
-              };
-
-              await this.snapshotStore.save(snapshot as any);
-              await this.snapshotStore.removePartial(operationId);
-            }
-          } catch (e) {
-            log('[%s] snapshot finalization failed: %O', operationId, e);
-          }
-        }
+        // Finalize tracing snapshot. The error catch below uses the same
+        // recorder so propagated failures still write the canonical S3
+        // snapshot instead of orphaning the partial (LOBE-8533).
+        await this.traceRecorder.finalize(operationId, {
+          appendEventsToLastStep: completionSignalEvents,
+          completionReason: reason,
+          error: stepResult.newState.error
+            ? {
+                message:
+                  this.extractErrorMessage(stepResult.newState.error) ??
+                  JSON.stringify(stepResult.newState.error),
+                type: String(
+                  stepResult.newState.error.type ??
+                    stepResult.newState.error.errorType ??
+                    'unknown',
+                ),
+              }
+            : undefined,
+          state: stepResult.newState,
+        });
       }
 
       return {
@@ -1082,8 +1050,33 @@ export class AgentRuntimeService {
         log('[%s] Failed to save error state (infra may be down): %O', operationId, saveError);
       }
 
+      await this.emitCompletionSignalEvents(operationId, finalStateWithError, 'error');
+
       // Dispatch onComplete + onError hooks
       await this.dispatchCompletionHooks(operationId, finalStateWithError, 'error');
+
+      // Finalize the partial snapshot into the canonical S3 path so the
+      // failed op is observable in the same place as a successful run.
+      // Without this, propagated errors (e.g. markPersistFatal from
+      // RuntimeExecutors) leave the partial as an orphan at
+      // `_partial/<op>.json` and the canonical
+      // `agent-traces/<agentId>/<topicId>/<op>.json` returns 404 — see
+      // LOBE-8533.
+      //
+      // `failedStep` synthesizes a step record for the failure because the
+      // real step never reached `appendStepToPartial` — it threw before the
+      // success path could push it. Without this synthetic step, the
+      // snapshot's step count would lag the assistant message that
+      // triggered the failing call.
+      await this.traceRecorder.finalize(operationId, {
+        completionReason: 'error',
+        error: {
+          message: formattedError.message ?? String(formattedError.type),
+          type: String(formattedError.type),
+        },
+        failedStep: { startedAt: stepStartAt, stepIndex },
+        state: finalStateWithError,
+      });
 
       throw error;
     } finally {
@@ -1368,15 +1361,25 @@ export class AgentRuntimeService {
    * Process human intervention
    */
   async processHumanIntervention(params: {
-    action: 'approve' | 'reject' | 'input' | 'select';
+    action: 'approve' | 'reject' | 'reject_continue' | 'input' | 'select';
     approvedToolCall?: any;
     humanInput?: any;
     operationId: string;
+    rejectAndContinue?: boolean;
     rejectionReason?: string;
     stepIndex: number;
+    toolMessageId?: string;
   }): Promise<{ messageId?: string }> {
-    const { operationId, stepIndex, action, approvedToolCall, humanInput, rejectionReason } =
-      params;
+    const {
+      operationId,
+      stepIndex,
+      action,
+      approvedToolCall,
+      humanInput,
+      rejectAndContinue,
+      rejectionReason,
+      toolMessageId,
+    } = params;
 
     try {
       log(
@@ -1394,7 +1397,13 @@ export class AgentRuntimeService {
           delay: 100,
           endpoint: `${this.baseURL}/run`,
           operationId,
-          payload: { approvedToolCall, humanInput, rejectionReason },
+          payload: {
+            approvedToolCall,
+            humanInput,
+            rejectAndContinue,
+            rejectionReason,
+            toolMessageId,
+          },
           priority: 'high',
           stepIndex,
         });
@@ -1426,11 +1435,21 @@ export class AgentRuntimeService {
     operationId: string;
     stepIndex: number;
   }) {
+    const contextWindowTokens =
+      metadata?.modelRuntimeConfig?.model && metadata?.modelRuntimeConfig?.provider
+        ? await getModelPropertyWithFallback<number | undefined>(
+            metadata.modelRuntimeConfig.model,
+            'contextWindowTokens',
+            metadata.modelRuntimeConfig.provider,
+          )
+        : undefined;
+
     // Create Agent instance — use custom factory if provided, otherwise default to GeneralChatAgent
     const generalConfig = {
       agentConfig: metadata?.agentConfig,
       compressionConfig: {
         enabled: metadata?.agentConfig?.chatConfig?.enableContextCompression ?? true,
+        maxWindowToken: contextWindowTokens ?? undefined,
       },
       dynamicInterventionAudits,
       modelRuntimeConfig: metadata?.modelRuntimeConfig,
@@ -1449,6 +1468,7 @@ export class AgentRuntimeService {
       discordContext: metadata?.discordContext,
       userTimezone: metadata?.userTimezone,
       evalContext: metadata?.evalContext,
+      hookDispatcher,
       loadAgentState: this.coordinator.loadAgentState.bind(this.coordinator),
       messageModel: this.messageModel,
       operationId,
@@ -1533,60 +1553,204 @@ export class AgentRuntimeService {
   }
 
   /**
-   * Handle human intervention logic
+   * Handle human intervention logic.
+   *
+   * Mirrors the client-side flow in `conversationControl.ts`:
+   * - `approveToolCalling` → write intervention=approved, resume via
+   *   `phase: 'human_approved_tool'` so the runtime short-circuits into
+   *   `call_tool` with `skipCreateToolMessage: true`.
+   * - `rejectToolCalling` → write intervention=rejected and halt
+   *   (`status='interrupted'`, `interruption.reason='human_rejected'`).
+   * - `rejectAndContinueToolCalling` → write intervention=rejected and
+   *   resume via `phase: 'user_input'` so the next LLM call treats the
+   *   rejection content as user feedback.
    */
   private async handleHumanIntervention(
     runtime: AgentRuntime,
     state: any,
-    intervention: { approvedToolCall?: any; humanInput?: any; rejectionReason?: string },
+    intervention: {
+      approvedToolCall?: any;
+      humanInput?: any;
+      rejectAndContinue?: boolean;
+      rejectionReason?: string;
+      toolMessageId?: string;
+    },
   ) {
-    const { humanInput, approvedToolCall, rejectionReason } = intervention;
+    const { humanInput, approvedToolCall, rejectAndContinue, rejectionReason, toolMessageId } =
+      intervention;
 
+    // ---- A. approve ----
     if (approvedToolCall && state.status === 'waiting_for_human') {
-      // TODO: implement approveToolCall logic
-      return { newState: state, nextContext: undefined };
-    } else if (rejectionReason && state.status === 'waiting_for_human') {
-      // TODO: implement rejectToolCall logic
-      return { newState: state, nextContext: undefined };
-    } else if (humanInput) {
-      // TODO: implement processHumanInput logic
+      if (!toolMessageId) {
+        log('[handleHumanIntervention] approve requires toolMessageId, got undefined');
+        return { newState: state, nextContext: undefined };
+      }
+
+      await this.messageModel.updateMessagePlugin(toolMessageId, {
+        intervention: { status: 'approved' },
+      });
+
+      const newState = structuredClone(state);
+      newState.lastModified = new Date().toISOString();
+      newState.pendingToolsCalling = (state.pendingToolsCalling ?? []).filter(
+        (t: any) => t.id !== approvedToolCall.id,
+      );
+      // Keep waiting_for_human while other tools remain pending; resume to
+      // running when this was the last one.
+      newState.status = newState.pendingToolsCalling.length > 0 ? 'waiting_for_human' : 'running';
+
+      // Dispatch afterHumanIntervention hook (approved)
+      hookDispatcher
+        .dispatch(
+          state.metadata?.operationId ?? '',
+          'afterHumanIntervention',
+          {
+            action: 'approve',
+            operationId: state.metadata?.operationId ?? '',
+            toolCallId: approvedToolCall.id,
+            userId: state.metadata?.userId,
+          },
+          state.metadata?._hooks,
+        )
+        .catch(() => {});
+
+      const nextContext: AgentRuntimeContext = {
+        payload: {
+          approvedToolCall,
+          parentMessageId: toolMessageId,
+          skipCreateToolMessage: true,
+        },
+        phase: 'human_approved_tool',
+      };
+
+      return { newState, nextContext };
+    }
+
+    // ---- B / C. reject ----
+    if (rejectionReason && state.status === 'waiting_for_human') {
+      if (!toolMessageId) {
+        log('[handleHumanIntervention] reject requires toolMessageId, got undefined');
+        return { newState: state, nextContext: undefined };
+      }
+
+      const rejectionContent = rejectionReason
+        ? `User reject this tool calling with reason: ${rejectionReason}`
+        : 'User reject this tool calling without reason';
+
+      await this.messageModel.updateToolMessage(toolMessageId, { content: rejectionContent });
+      await this.messageModel.updateMessagePlugin(toolMessageId, {
+        intervention: { rejectedReason: rejectionReason, status: 'rejected' },
+      });
+
+      // Find the tool_call_id for this tool message so we can drop it from
+      // pendingToolsCalling. pendingToolsCalling holds ChatToolPayload[] whose
+      // id === tool_call_id; the mapping lives in messagePlugins (plugin id
+      // === message id, toolCallId is a separate column).
+      let rejectedToolCallId: string | undefined;
+      try {
+        const plugin = await this.serverDB.query.messagePlugins.findFirst({
+          where: (mp: any, { eq }: any) => eq(mp.id, toolMessageId),
+        });
+        rejectedToolCallId = (plugin as any)?.toolCallId ?? undefined;
+      } catch (error) {
+        log('[handleHumanIntervention] failed to look up tool plugin: %O', error);
+      }
+
+      const newState = structuredClone(state);
+      newState.lastModified = new Date().toISOString();
+      newState.pendingToolsCalling = rejectedToolCallId
+        ? (state.pendingToolsCalling ?? []).filter((t: any) => t.id !== rejectedToolCallId)
+        : (state.pendingToolsCalling ?? []);
+
+      if (rejectAndContinue) {
+        // C: persist the rejection, then either (a) wait for the remaining
+        // pending tools to be resolved or (b) resume LLM once this is the
+        // last one. Returning a `phase: 'user_input'` nextContext while
+        // pendingToolsCalling is non-empty would cause executeStep to run
+        // runtime.step immediately, resuming the LLM with an unresolved
+        // batch — see LOBE-7151 review P1.
+
+        // Dispatch afterHumanIntervention hook (rejectAndContinue)
+        hookDispatcher
+          .dispatch(
+            state.metadata?.operationId ?? '',
+            'afterHumanIntervention',
+            {
+              action: 'rejectAndContinue',
+              operationId: state.metadata?.operationId ?? '',
+              rejectionReason,
+              toolCallId: rejectedToolCallId,
+              userId: state.metadata?.userId,
+            },
+            state.metadata?._hooks,
+          )
+          .catch(() => {});
+
+        if (newState.pendingToolsCalling.length > 0) {
+          newState.status = 'waiting_for_human';
+          return { newState, nextContext: undefined };
+        }
+        newState.status = 'running';
+        const nextContext: AgentRuntimeContext = { phase: 'user_input' };
+        return { newState, nextContext };
+      }
+
+      // B: halt. Use interrupted + reason='human_rejected' to reuse the
+      // existing terminal-state plumbing (early-exit, completion hooks, etc).
+
+      // Dispatch onStopByHumanIntervention hook
+      hookDispatcher
+        .dispatch(
+          state.metadata?.operationId ?? '',
+          'onStopByHumanIntervention',
+          {
+            operationId: state.metadata?.operationId ?? '',
+            rejectionReason,
+            toolCallId: rejectedToolCallId,
+            userId: state.metadata?.userId,
+          },
+          state.metadata?._hooks,
+        )
+        .catch(() => {});
+
+      newState.status = 'interrupted';
+      newState.interruption = {
+        canResume: false,
+        interruptedAt: new Date().toISOString(),
+        reason: 'human_rejected',
+      };
+      return { newState, nextContext: undefined };
+    }
+
+    // ---- human_prompt / human_select (submitToolInteraction) — out of scope
+    //      for this change; wire up in a follow-up issue.
+    if (humanInput) {
       return { newState: state, nextContext: undefined };
     }
 
     return { newState: state, nextContext: undefined };
   }
 
-  /**
-   * Dispatch onComplete (and onError) hooks via HookDispatcher.
-   * Fire-and-forget: errors are logged but never thrown.
-   */
-  private async dispatchCompletionHooks(
-    operationId: string,
-    state: any,
-    reason: string,
-  ): Promise<void> {
-    try {
-      const metadata = state?.metadata || {};
+  private buildCompletionLifecycleEvent(operationId: string, state: any, reason: string) {
+    const metadata = state?.metadata || {};
+    const lastAssistantContent = state?.messages
+      ?.slice()
+      .reverse()
+      .find(
+        (m: { content?: string; role: string }) => m.role === 'assistant' && m.content,
+      )?.content;
+    const duration = state?.createdAt
+      ? Date.now() - new Date(state.createdAt).getTime()
+      : undefined;
 
-      // Extract last assistant content from state messages
-      const lastAssistantContent = state?.messages
-        ?.slice()
-        .reverse()
-        .find(
-          (m: { content?: string; role: string }) => m.role === 'assistant' && m.content,
-        )?.content;
-
-      const duration = state?.createdAt
-        ? Date.now() - new Date(state.createdAt).getTime()
-        : undefined;
-
-      const event = {
+    return {
+      event: {
         agentId: metadata?.agentId || '',
         cost: state?.cost?.total,
         duration,
         errorDetail: state?.error,
         errorMessage: this.extractErrorMessage?.(state?.error) || String(state?.error || ''),
-        // Full state available in local mode only (not serialized to webhooks)
+        errorType: this.extractErrorType?.(state?.error),
         finalState: state,
         lastAssistantContent,
         llmCalls: state?.usage?.llm?.apiCalls,
@@ -1598,18 +1762,86 @@ export class AgentRuntimeService {
         topicId: metadata?.topicId,
         totalTokens: state?.usage?.llm?.tokens?.total,
         userId: metadata?.userId || this.userId,
-      };
+      },
+      metadata,
+    };
+  }
 
-      // Dispatch onComplete hooks
+  /**
+   * Emits completion AgentSignal source events and returns compact snapshot events.
+   * Fire-and-forget: errors are logged but never thrown.
+   */
+  private async emitCompletionSignalEvents(
+    operationId: string,
+    state: any,
+    reason: string,
+  ): Promise<Array<{ [key: string]: unknown; type: string }>> {
+    try {
+      const { metadata } = this.buildCompletionLifecycleEvent(operationId, state, reason);
+      const completionSignalEmission =
+        reason === 'error'
+          ? await emitAgentSignalSourceEvent(
+              {
+                payload: {
+                  agentId: metadata?.agentId,
+                  errorMessage: this.extractErrorMessage?.(state?.error),
+                  operationId,
+                  reason,
+                  serializedContext: undefined,
+                  topicId: metadata?.topicId,
+                  turnCount: state?.stepCount || 0,
+                },
+                sourceId: `${operationId}:complete:${reason}`,
+                sourceType: 'agent.execution.failed',
+              },
+              {
+                agentId: metadata?.agentId,
+                db: this.serverDB,
+                userId: metadata?.userId || this.userId,
+              },
+              { ignoreError: true },
+            )
+          : await emitAgentSignalSourceEvent(
+              {
+                payload: {
+                  agentId: metadata?.agentId,
+                  operationId,
+                  serializedContext: undefined,
+                  steps: state?.stepCount || 0,
+                  topicId: metadata?.topicId,
+                  turnCount: state?.stepCount || 0,
+                },
+                sourceId: `${operationId}:complete:${reason}`,
+                sourceType: 'agent.execution.completed',
+              },
+              {
+                agentId: metadata?.agentId,
+                db: this.serverDB,
+                userId: metadata?.userId || this.userId,
+              },
+              { ignoreError: true },
+            );
+
+      return toAgentSignalSnapshotEvents(completionSignalEmission);
+    } catch (error) {
+      log('[%s] Completion signal emission error (non-fatal): %O', operationId, error);
+      return [];
+    }
+  }
+
+  /**
+   * Dispatch onComplete (and onError) hooks via HookDispatcher.
+   * Fire-and-forget: errors are logged but never thrown.
+   */
+  private async dispatchCompletionHooks(operationId: string, state: any, reason: string) {
+    try {
+      const { event, metadata } = this.buildCompletionLifecycleEvent(operationId, state, reason);
+
       await hookDispatcher.dispatch(operationId, 'onComplete', event, metadata._hooks);
 
-      // Also dispatch onError hooks if reason is error
       if (reason === 'error') {
         await hookDispatcher.dispatch(operationId, 'onError', event, metadata._hooks);
 
-        // Persist error into the assistant message so the frontend can display it
-        // after fetching messages from DB. Without this, the message stays with
-        // placeholder content and no error indicator.
         const assistantMessageId = metadata?.assistantMessageId;
         if (assistantMessageId && state?.error) {
           const errorMessage = this.extractErrorMessage(state.error) || String(state.error);
@@ -1630,11 +1862,10 @@ export class AgentRuntimeService {
           }
         }
       }
-
-      // Cleanup hooks after completion
-      hookDispatcher.unregister(operationId);
     } catch (error) {
       log('[%s] Hook dispatch error (non-fatal): %O', operationId, error);
+    } finally {
+      hookDispatcher.unregister(operationId);
     }
   }
 
@@ -1666,6 +1897,23 @@ export class AgentRuntimeService {
     // Fallback to message or type
     if (error.message && error.message !== 'error') return error.message;
     if (error.type || error.errorType) return String(error.type || error.errorType);
+
+    return undefined;
+  }
+
+  /**
+   * Extract a stable error code (e.g. `NoAvailableProvider`,
+   * `InvalidProviderAPIKey`) from the agent state error object. Used by
+   * downstream consumers (bot reply rendering, observability) to dispatch on
+   * the error kind without pattern-matching free-form messages.
+   */
+  private extractErrorType(error: any): string | undefined {
+    if (!error) return undefined;
+
+    // ChatCompletionErrorPayload / ChatMessageError both expose the code as
+    // `errorType` or `type` at the top level.
+    const errorType = error.errorType || error.type;
+    if (errorType) return String(errorType);
 
     return undefined;
   }
@@ -1852,6 +2100,7 @@ export class AgentRuntimeService {
       // If stopped due to executeSync's maxSteps limit, need to manually dispatch onComplete hooks
       // Note: If stopped due to state.maxSteps being reached, onComplete has already been called in executeStep
       if (state.status !== 'done' && state.status !== 'error') {
+        await this.emitCompletionSignalEvents(operationId, state, 'max_steps');
         await this.dispatchCompletionHooks(operationId, state, 'max_steps');
       }
     }

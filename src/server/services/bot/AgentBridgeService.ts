@@ -1,22 +1,34 @@
 import type { ChatTopicBotContext, ExecAgentResult } from '@lobechat/types';
 import { RequestTrigger } from '@lobechat/types';
 import type { Message, SentMessage, Thread } from 'chat';
-import { emoji } from 'chat';
 import debug from 'debug';
 
+import type { MessengerPlatform } from '@/config/messenger';
+import { AgentBotProviderModel } from '@/database/models/agentBotProvider';
 import { TopicModel } from '@/database/models/topic';
 import { UserModel } from '@/database/models/user';
 import type { LobeChatDatabase } from '@/database/type';
 import { createAbortError, isAbortError } from '@/server/services/agentRuntime/abort';
 import { AiAgentService } from '@/server/services/aiAgent';
+import { GatewayService } from '@/server/services/gateway';
+import { getMessageGatewayClient } from '@/server/services/gateway/MessageGatewayClient';
 import { isQueueAgentRuntimeEnabled } from '@/server/services/queue/impls';
 import { SystemAgentService } from '@/server/services/systemAgent';
 
 import { formatPrompt as formatPromptUtil } from './formatPrompt';
-import type { PlatformClient } from './platforms';
-import { platformRegistry } from './platforms';
+import type { BotReplyLocale, PlatformClient } from './platforms';
 import {
+  getBotReplyLocale,
+  getStepReactionEmoji,
+  platformRegistry,
+  RECEIVED_REACTION_EMOJI,
+  THINKING_REACTION_EMOJI,
+} from './platforms';
+import { clearReactionState, saveReactionState } from './reactionState';
+import {
+  renderAgentError,
   renderError,
+  renderErrorWithDetails,
   renderFinalReply,
   renderStart,
   renderStepProgress,
@@ -35,9 +47,6 @@ const TOPIC_STALE_THRESHOLD = 4 * 60 * 60 * 1000; // 4 hours
 // PostgreSQL error code for foreign key constraint violations.
 // See: https://www.postgresql.org/docs/current/errcodes-appendix.html
 const PG_FOREIGN_KEY_VIOLATION = '23503';
-
-// Status emoji added on receive, removed on complete
-const RECEIVED_EMOJI = emoji.eyes;
 
 /**
  * Extract a human-readable error message from agent runtime error objects.
@@ -96,6 +105,21 @@ interface BridgeHandlerOpts {
   charLimit?: number;
   client?: PlatformClient;
   displayToolCalls?: boolean;
+  /**
+   * Locale for system-generated reply text (errors, stopped notice, etc.).
+   * Picked per platform — see `getBotReplyLocale`. When omitted we fall back
+   * to inferring from `botContext.platform`, then to English.
+   */
+  replyLocale?: BotReplyLocale;
+}
+
+/** Snapshot of the emoji currently applied to a given user message. */
+interface ActiveReaction {
+  applicationId?: string;
+  emoji: string;
+  platform?: string;
+  reactionThreadId: string;
+  userMessageId: string;
 }
 
 /**
@@ -139,6 +163,15 @@ export class AgentBridgeService {
   private static pendingStopThreads = new Set<string>();
 
   /**
+   * Per-thread snapshot of the emoji currently attached to the user message.
+   * Used by the in-memory execution path so that consecutive step callbacks
+   * can remove the previous emoji before adding a new one. Queue mode relies
+   * on Redis (`reactionState`) for the same purpose since callbacks land in a
+   * different process.
+   */
+  private static activeReactions = new Map<string, ActiveReaction>();
+
+  /**
    * Check if a thread currently has an active agent execution.
    */
   static isThreadActive(threadId: string): boolean {
@@ -160,6 +193,73 @@ export class AgentBridgeService {
     AgentBridgeService.activeOperations.delete(threadId);
     AgentBridgeService.pendingStopThreads.delete(threadId);
     AgentBridgeService.startupControllers.delete(threadId);
+    AgentBridgeService.activeReactions.delete(threadId);
+  }
+
+  /**
+   * Apply (or swap to) the given emoji on a user message. Tracks the current
+   * emoji in an in-process map so the next call can remove it before adding
+   * the new one — the user only ever sees one bot reaction at a time.
+   *
+   * When `botContext` is provided (queue mode hand-off), the new state is
+   * also mirrored to Redis so the webhook callback service — which runs in a
+   * different process — can pick up swapping from here.
+   *
+   * All platform API calls are fire-and-forget via `safeSideEffect`: a
+   * transient reaction error must never abort the main message flow.
+   */
+  private async setReaction(
+    thread: Thread<ThreadState>,
+    message: Message,
+    client: PlatformClient | undefined,
+    nextEmoji: string,
+    botContext?: ChatTopicBotContext,
+  ): Promise<void> {
+    const reactionThreadId = client?.resolveReactionThreadId?.(thread.id, message.id) ?? thread.id;
+    const current = AgentBridgeService.activeReactions.get(thread.id);
+    if (current && current.emoji === nextEmoji && current.userMessageId === message.id) {
+      return;
+    }
+    const prevEmoji = current?.userMessageId === message.id ? current.emoji : null;
+    const messenger = client?.getMessenger(reactionThreadId);
+    await safeSideEffect(
+      () => messenger?.replaceReaction?.(message.id, prevEmoji, nextEmoji) ?? Promise.resolve(),
+      'replace reaction',
+    );
+    AgentBridgeService.activeReactions.set(thread.id, {
+      applicationId: botContext?.applicationId,
+      emoji: nextEmoji,
+      platform: botContext?.platform,
+      reactionThreadId,
+      userMessageId: message.id,
+    });
+
+    if (botContext?.platform && botContext?.applicationId && message.id) {
+      await saveReactionState(botContext.platform, botContext.applicationId, message.id, {
+        emoji: nextEmoji,
+        reactionThreadId,
+      });
+    }
+  }
+
+  /**
+   * Remove whatever emoji is currently stored for this thread and drop the
+   * tracking entry. Safe to call even when no reaction was set.
+   */
+  private async clearReaction(thread: Thread<ThreadState>, client?: PlatformClient): Promise<void> {
+    const current = AgentBridgeService.activeReactions.get(thread.id);
+    if (!current) return;
+    AgentBridgeService.activeReactions.delete(thread.id);
+    const messenger = client?.getMessenger(current.reactionThreadId);
+    await safeSideEffect(
+      () =>
+        messenger?.replaceReaction?.(current.userMessageId, current.emoji, null) ??
+        Promise.resolve(),
+      'clear reaction',
+    );
+    if (current.platform && current.applicationId) {
+      await clearReactionState(current.platform, current.applicationId, current.userMessageId);
+    }
   }
 
   /**
@@ -220,29 +320,71 @@ export class AgentBridgeService {
   }
 
   private async finishStartupFailure(params: {
+    client?: PlatformClient;
     error?: unknown;
+    operationId?: string;
     progressMessage?: SentMessage;
+    replyLocale?: BotReplyLocale;
     stopped?: boolean;
     thread: Thread<ThreadState>;
     userMessage: Message;
   }): Promise<void> {
-    const { error, progressMessage, stopped, thread, userMessage } = params;
+    const {
+      client,
+      error,
+      operationId,
+      progressMessage,
+      replyLocale,
+      stopped,
+      thread,
+      userMessage,
+    } = params;
     const errorMessage =
       error instanceof Error ? error.message : error ? String(error) : 'Agent execution failed';
 
+    log(
+      'finishStartupFailure: thread=%s, operationId=%s, stopped=%s, error=%s',
+      thread.id,
+      operationId,
+      stopped,
+      errorMessage,
+    );
+
     AgentBridgeService.clearActiveThread(thread.id);
+
+    const errorContent = {
+      markdown: stopped
+        ? renderStopped(errorMessage, replyLocale)
+        : renderError(operationId, replyLocale),
+    };
 
     if (progressMessage) {
       try {
-        await progressMessage.edit(
-          stopped ? renderStopped(errorMessage) : renderError(errorMessage),
-        );
+        await progressMessage.edit(errorContent);
       } catch (editError) {
         log('finishStartupFailure: failed to edit progress message: %O', editError);
       }
+    } else {
+      // No placeholder message (e.g. gateway typing mode) — post a new message
+      // so the user still sees the error instead of a silently frozen typing indicator.
+      try {
+        await thread.post(errorContent);
+      } catch (postError) {
+        log('finishStartupFailure: failed to post error message: %O', postError);
+      }
     }
 
-    await this.removeReceivedReaction(thread, userMessage);
+    await this.clearReaction(thread, client);
+    void userMessage;
+  }
+
+  /**
+   * Resolve the locale to use for system-generated reply text. Prefers the
+   * caller-provided value (passed in by BotMessageRouter), falls back to a
+   * platform-derived default so legacy callers still get the right copy.
+   */
+  private resolveReplyLocale(opts: BridgeHandlerOpts): BotReplyLocale {
+    return opts.replyLocale ?? getBotReplyLocale(opts.botContext?.platform);
   }
 
   /**
@@ -254,6 +396,7 @@ export class AgentBridgeService {
     opts: BridgeHandlerOpts,
   ): Promise<void> {
     const { agentId, botContext, charLimit, displayToolCalls } = opts;
+    const replyLocale = this.resolveReplyLocale(opts);
 
     log(
       'handleMention: agentId=%s, user=%s, text=%s, attachments=%d',
@@ -282,12 +425,7 @@ export class AgentBridgeService {
       // Immediate feedback: mark as received + show typing. Both are
       // non-essential UX niceties; a transient platform network error here
       // (e.g. ECONNRESET to api.telegram.org) must NOT abort the main flow.
-      const reactionThreadId =
-        client?.resolveReactionThreadId?.(thread.id, message.id) ?? thread.id;
-      await safeSideEffect(
-        () => thread.adapter.addReaction(reactionThreadId, message.id, RECEIVED_EMOJI),
-        'add eyes',
-      );
+      await this.setReaction(thread, message, client, RECEIVED_REACTION_EMOJI, botContext);
 
       // Auto-subscribe to thread (platforms can opt out, e.g. Discord top-level channels)
       const subscribe = client?.shouldSubscribe?.(thread.id) ?? true;
@@ -300,6 +438,12 @@ export class AgentBridgeService {
       // Fetch channel context for Discord context injection
       const channelContext = await this.fetchChannelContext(thread);
 
+      // Transition from "received" to "thinking" right before we hand off to
+      // the agent runtime. The first afterStep hook fires only after the
+      // first LLM call completes (often 5-10s), so without this swap the
+      // user would see 👀 for the entire duration of the first LLM call.
+      await this.setReaction(thread, message, client, THINKING_REACTION_EMOJI, botContext);
+
       try {
         // executeWithCallback handles progress message (post + edit at each step)
         // The final reply is edited into the progress message by onComplete
@@ -310,6 +454,7 @@ export class AgentBridgeService {
           charLimit,
           client,
           displayToolCalls,
+          replyLocale,
           trigger: RequestTrigger.Bot,
         });
         queueHandoffSucceeded = queueMode;
@@ -321,10 +466,10 @@ export class AgentBridgeService {
           log('handleMention: stored topicId=%s in thread=%s state', topicId, thread.id);
         }
       } catch (error) {
-        log('handleMention error: %O', error);
-        const msg = error instanceof Error ? error.message : String(error);
+        const operationId = AgentBridgeService.activeOperations.get(thread.id);
+        log('handleMention error: operationId=%s, %O', operationId, error);
         try {
-          await thread.post(`**Agent Execution Failed**\n\`\`\`\n${msg}\n\`\`\``);
+          await thread.post({ markdown: renderError(operationId, replyLocale) });
         } catch (postError) {
           log('handleMention: failed to post error message: %O', postError);
         }
@@ -334,7 +479,7 @@ export class AgentBridgeService {
       // In queue mode, the callback owns cleanup only after webhook handoff succeeds.
       // If setup fails before that point, clean up locally to avoid leaked reactions.
       if (!queueMode || !queueHandoffSucceeded) {
-        await this.removeReceivedReaction(thread, message, client);
+        await this.clearReaction(thread, client);
       }
     }
   }
@@ -348,6 +493,7 @@ export class AgentBridgeService {
     opts: BridgeHandlerOpts,
   ): Promise<void> {
     const { agentId, botContext, charLimit, displayToolCalls } = opts;
+    const replyLocale = this.resolveReplyLocale(opts);
     const threadState = await thread.state;
     const topicId = threadState?.topicId;
 
@@ -421,13 +567,14 @@ export class AgentBridgeService {
       // Immediate feedback: mark as received + show typing. Both are
       // non-essential UX niceties; a transient platform network error here
       // (e.g. ECONNRESET to api.telegram.org) must NOT abort the main flow.
-      const reactionThreadId =
-        opts.client?.resolveReactionThreadId?.(thread.id, message.id) ?? thread.id;
-      await safeSideEffect(
-        () => thread.adapter.addReaction(reactionThreadId, message.id, RECEIVED_EMOJI),
-        'add eyes',
-      );
+      await this.setReaction(thread, message, opts.client, RECEIVED_REACTION_EMOJI, botContext);
       await safeSideEffect(() => thread.startTyping(), 'startTyping');
+
+      // Transition from "received" to "thinking" right before we hand off to
+      // the agent runtime. The first afterStep hook fires only after the
+      // first LLM call completes (often 5-10s), so without this swap the
+      // user would see 👀 for the entire duration of the first LLM call.
+      await this.setReaction(thread, message, opts.client, THINKING_REACTION_EMOJI, botContext);
 
       try {
         // executeWithCallback handles progress message (post + edit at each step)
@@ -438,6 +585,7 @@ export class AgentBridgeService {
           charLimit,
           client: opts.client,
           displayToolCalls,
+          replyLocale,
           topicId,
           trigger: RequestTrigger.Bot,
         });
@@ -459,9 +607,12 @@ export class AgentBridgeService {
           return this.handleMention(thread, message, opts);
         }
 
-        log('handleSubscribedMessage error: %O', error);
+        const operationId = AgentBridgeService.activeOperations.get(thread.id);
+        log('handleSubscribedMessage error: operationId=%s, %O', operationId, error);
         try {
-          await thread.post(`**Agent Execution Failed**. Details:\n\`\`\`\n${errMsg}\n\`\`\``);
+          await thread.post({
+            markdown: renderErrorWithDetails(errMsg, replyLocale, operationId),
+          });
         } catch (postError) {
           log('handleSubscribedMessage: failed to post error message: %O', postError);
         }
@@ -470,7 +621,7 @@ export class AgentBridgeService {
       AgentBridgeService.activeThreads.delete(thread.id);
       // In queue mode, the callback owns cleanup only after webhook handoff succeeds.
       if (!queueMode || !queueHandoffSucceeded) {
-        await this.removeReceivedReaction(thread, message, opts.client);
+        await this.clearReaction(thread, opts.client);
       }
     }
   }
@@ -491,23 +642,31 @@ export class AgentBridgeService {
       charLimit?: number;
       client?: PlatformClient;
       displayToolCalls?: boolean;
+      replyLocale: BotReplyLocale;
       topicId?: string;
       trigger?: string;
     },
   ): Promise<{ reply: string; topicId: string }> {
     // Resolve bot platform context from platform registry
-    let botPlatformContext:
+    const platformDef = opts.botContext?.platform
+      ? platformRegistry.getPlatform(opts.botContext.platform)
+      : undefined;
+    const botPlatformContext:
       | { platformName: string; supportsMarkdown: boolean; warnings?: string[] }
-      | undefined;
-    if (opts.botContext?.platform) {
-      const platformDef = platformRegistry.getPlatform(opts.botContext.platform);
-      if (platformDef) {
-        botPlatformContext = {
+      | undefined = platformDef
+      ? {
           platformName: platformDef.name,
           supportsMarkdown: platformDef.supportsMarkdown !== false,
-        };
-      }
-    }
+        }
+      : undefined;
+    // Whether we can edit a previously-posted message in place. When false
+    // (QQ/WeChat today), the chat-adapter falls editMessage back to postMessage,
+    // so each step/completion edit surfaces as a NEW message — leaving the
+    // placeholder stranded and the final reply duplicated. We still post an ack
+    // so the user gets immediate feedback, but skip tracking it as
+    // `progressMessage` so downstream hooks post the final reply fresh instead
+    // of editing the placeholder.
+    const supportsMessageEdit = platformDef?.supportsMessageEdit !== false;
 
     const {
       agentId,
@@ -516,6 +675,7 @@ export class AgentBridgeService {
       charLimit,
       client,
       displayToolCalls,
+      replyLocale,
       topicId,
       trigger,
     } = opts;
@@ -524,13 +684,91 @@ export class AgentBridgeService {
     const aiAgentService = new AiAgentService(this.db, this.userId);
     const timezone = await this.loadTimezone();
 
-    await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+    // When the message-gateway is configured AND the platform supports typing
+    // indicators, skip the ack/progress message and rely on the gateway's
+    // alarm-based typing indicator throughout AI generation.
+    // Posting an ack message cancels platform-level typing (e.g. Discord), and the
+    // gateway typing makes ack redundant as user feedback.
+    // For platforms without typing support (no triggerTyping on messenger), the
+    // gateway typing is invisible, so we still send an ack message as user feedback.
+    const gwClient = getMessageGatewayClient();
+    const platformSupportsTyping =
+      client && botContext?.platformThreadId
+        ? !!client.getMessenger(botContext.platformThreadId).triggerTyping
+        : true;
+    const useGatewayTyping = gwClient.isEnabled && platformSupportsTyping;
 
     let progressMessage: SentMessage | undefined;
-    try {
-      progressMessage = await thread.post(renderStart(userMessage.text, { timezone }));
-    } catch (error) {
-      log('executeWithCallback: failed to post initial placeholder message: %O', error);
+    let gatewayConnectionId: string | undefined;
+    if (useGatewayTyping) {
+      log('executeWithWebhooks: using gateway typing, skipping ack message');
+
+      // Platform typing (best-effort, must not block AI generation)
+      await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+
+      // Start gateway typing immediately so the alarm keeps it alive through
+      // the entire AI generation (platform typing expires after ~10s).
+      if (botContext?.platformThreadId && botContext?.applicationId) {
+        const platform = botContext.platformThreadId.split(':')[0];
+        try {
+          if (botContext.messengerInstallationKey) {
+            // Messenger run: shard typing by `(platform, lobeUserId)` so each
+            // user gets their own DO. Solves both the cross-conversation
+            // TypingState overwrite bug (single shared DO) and the 200K-MAU
+            // single-DO hot-spot. The connectionId is registered lazily and
+            // cached per-process — see GatewayService.ensureUserMessengerConnected.
+            const gateway = new GatewayService();
+            const connectionId = await gateway.ensureUserMessengerConnected({
+              installationKey: botContext.messengerInstallationKey,
+              platform: platform as MessengerPlatform,
+              userId: this.userId,
+            });
+            if (connectionId) {
+              gatewayConnectionId = connectionId;
+              gwClient.startTyping(connectionId, botContext.platformThreadId!).catch((err) => {
+                log('executeWithWebhooks: messenger gateway startTyping failed: %O', err);
+              });
+            }
+          } else {
+            // Per-agent bot provider: typing keyed by the provider row id —
+            // legacy path for `agent_bot_providers`-backed bots.
+            const row = await AgentBotProviderModel.findByPlatformAndAppId(
+              this.db,
+              platform,
+              botContext.applicationId,
+            );
+            if (row?.id) {
+              gatewayConnectionId = row.id;
+              gwClient.startTyping(row.id, botContext.platformThreadId!).catch((err) => {
+                log('executeWithWebhooks: gateway startTyping failed: %O', err);
+              });
+            }
+          }
+        } catch (err) {
+          log('executeWithWebhooks: gateway provider lookup failed: %O', err);
+        }
+      }
+    } else if (!supportsMessageEdit) {
+      // Edit-incapable platform (QQ today): the user still wants immediate
+      // feedback that we received their message, but every "edit" the
+      // adapter performs surfaces as a NEW message. So fire-and-forget the
+      // ack here without tracking it as `progressMessage` — afterStep/onComplete
+      // will see `progressMessage === undefined` and correctly post the final
+      // reply as its own message instead of editing.
+      await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+      await safeSideEffect(
+        () => thread.post(renderStart(userMessage.text, { lng: replyLocale, timezone })),
+        'post ack (no-edit platform)',
+      );
+    } else {
+      await safeSideEffect(() => thread.startTyping(), 'startTyping (executeWithWebhooks)');
+      try {
+        progressMessage = await thread.post(
+          renderStart(userMessage.text, { lng: replyLocale, timezone }),
+        );
+      } catch (error) {
+        log('executeWithWebhooks: failed to post initial placeholder message: %O', error);
+      }
     }
 
     const { files, warnings: fileWarnings } = await this.resolveFiles(userMessage, client);
@@ -545,6 +783,11 @@ export class AgentBridgeService {
     const callbackUrl = '/api/agent/webhooks/bot-callback';
     const webhookBody = {
       applicationId: botContext?.applicationId,
+      // Forward the messenger discriminator (set by MessengerRouter for runs
+      // originated by the shared Messenger bot). The callback uses this — not
+      // the synthetic applicationId shape — to decide which credential source
+      // to read from.
+      messengerInstallationKey: botContext?.messengerInstallationKey,
       platformThreadId: botContext?.platformThreadId,
       progressMessageId: progressMessage?.id,
       // Pass thread name only if it's user-set.
@@ -554,6 +797,13 @@ export class AgentBridgeService {
         channelContext?.thread?.name && /^Thread \d/.test(channelContext.thread.name)
           ? undefined
           : channelContext?.thread?.name,
+      // Forward the lobe userId so messenger callbacks can rebuild the same
+      // per-user gateway connectionId (`messenger:<platform>[:<tenant>]:user-<userId>`)
+      // that we used to start typing here. Without it, `BotCallbackService`
+      // falls back to `connectionId: ''` and `stopGatewayTyping` becomes a
+      // no-op — leaving the typing indicator to expire on the gateway's 60s
+      // alarm timeout instead of stopping at completion.
+      userId: this.userId,
       userMessageId: userMessage.id,
     };
 
@@ -573,9 +823,11 @@ export class AgentBridgeService {
         botPlatformContext,
         callbackUrl,
         channelContext,
+        client,
         files,
         progressMessage,
         prompt,
+        replyLocale,
         topicId,
         trigger,
         webhookBody,
@@ -593,10 +845,13 @@ export class AgentBridgeService {
       client,
       displayToolCalls,
       files,
+      gatewayConnectionId,
       progressMessage,
       prompt,
+      replyLocale,
       topicId,
       trigger,
+      userMessage,
       webhookBody,
     });
   }
@@ -614,9 +869,11 @@ export class AgentBridgeService {
       botPlatformContext?: { platformName: string; supportsMarkdown: boolean };
       callbackUrl: string;
       channelContext?: DiscordChannelContext;
+      client?: PlatformClient;
       files?: any;
       progressMessage?: SentMessage;
       prompt: string;
+      replyLocale: BotReplyLocale;
       topicId?: string;
       trigger?: string;
       webhookBody: Record<string, unknown>;
@@ -628,9 +885,11 @@ export class AgentBridgeService {
       botPlatformContext,
       callbackUrl,
       channelContext,
+      client,
       files,
       progressMessage,
       prompt,
+      replyLocale,
       topicId,
       trigger,
       webhookBody,
@@ -695,8 +954,10 @@ export class AgentBridgeService {
       }
 
       await this.finishStartupFailure({
+        client,
         error,
         progressMessage,
+        replyLocale,
         stopped: isAbortError(error),
         thread,
         userMessage,
@@ -706,8 +967,11 @@ export class AgentBridgeService {
 
     if (!result.success) {
       await this.finishStartupFailure({
+        client,
         error: result.error,
+        operationId: result.operationId,
         progressMessage,
+        replyLocale,
         thread,
         userMessage,
       });
@@ -755,10 +1019,13 @@ export class AgentBridgeService {
       client?: PlatformClient;
       displayToolCalls?: boolean;
       files?: any;
+      gatewayConnectionId?: string;
       progressMessage?: SentMessage;
       prompt: string;
+      replyLocale: BotReplyLocale;
       topicId?: string;
       trigger?: string;
+      userMessage?: Message;
       webhookBody: Record<string, unknown>;
     },
   ): Promise<{ reply: string; topicId: string }> {
@@ -772,17 +1039,35 @@ export class AgentBridgeService {
       client,
       displayToolCalls,
       files,
+      gatewayConnectionId,
       prompt,
+      replyLocale,
       topicId,
       trigger,
+      userMessage,
       webhookBody,
     } = opts;
 
     let { progressMessage } = opts;
     let operationStartTime = 0;
+    // Tracks the last markdown body written to `progressMessage` so we can
+    // skip redundant edits. Telegram rejects edits with identical content
+    // ("message is not modified"), and the final reply often matches the
+    // last streamed progress frame.
+    let lastProgressText: string | undefined;
+
+    const stopGatewayTyping = () => {
+      if (gatewayConnectionId && botContext?.platformThreadId) {
+        const gwClient = getMessageGatewayClient();
+        gwClient.stopTyping(gatewayConnectionId, botContext.platformThreadId).catch((err) => {
+          log('executeWithCallback[local]: gateway stopTyping failed: %O', err);
+        });
+      }
+    };
 
     return new Promise<{ reply: string; topicId: string }>((resolve, reject) => {
       const timeout = setTimeout(() => {
+        stopGatewayTyping();
         reject(new Error(`Agent execution timed out`));
       }, EXECUTION_TIMEOUT);
 
@@ -808,37 +1093,54 @@ export class AgentBridgeService {
           hooks: [
             {
               handler: async (event) => {
-                if (!event.shouldContinue || !progressMessage || displayToolCalls === false) return;
+                if (event.shouldContinue && userMessage) {
+                  const desiredEmoji = getStepReactionEmoji(event.stepType, event.toolsCalling);
+                  await this.setReaction(thread, userMessage, client, desiredEmoji, botContext);
+                }
 
-                const msgBody = renderStepProgress({
-                  content: event.content,
-                  elapsedMs: event.elapsedMs ?? getElapsedMs(),
-                  executionTimeMs: event.executionTimeMs ?? 0,
-                  lastContent: event.lastLLMContent,
-                  lastToolsCalling: event.lastToolsCalling,
-                  reasoning: event.reasoning,
-                  stepType: (event.stepType as 'call_llm' | 'call_tool') ?? 'call_llm',
-                  thinking: event.thinking ?? false,
-                  toolsCalling: event.toolsCalling,
-                  toolsResult: event.toolsResult,
-                  totalCost: event.totalCost ?? 0,
-                  totalInputTokens: event.totalInputTokens ?? 0,
-                  totalOutputTokens: event.totalOutputTokens ?? 0,
-                  totalSteps: event.totalSteps ?? 0,
-                  totalTokens: event.totalTokens ?? 0,
-                  totalToolCalls: event.totalToolCalls ?? 0,
-                });
+                if (!event.shouldContinue || !progressMessage || displayToolCalls !== true) return;
+
+                const msgBody = renderStepProgress(
+                  {
+                    content: event.content,
+                    elapsedMs: event.elapsedMs ?? getElapsedMs(),
+                    executionTimeMs: event.executionTimeMs ?? 0,
+                    lastContent: event.lastLLMContent,
+                    lastToolsCalling: event.lastToolsCalling,
+                    reasoning: event.reasoning,
+                    stepType: (event.stepType as 'call_llm' | 'call_tool') ?? 'call_llm',
+                    thinking: event.thinking ?? false,
+                    toolsCalling: event.toolsCalling,
+                    toolsResult: event.toolsResult,
+                    totalCost: event.totalCost ?? 0,
+                    totalInputTokens: event.totalInputTokens ?? 0,
+                    totalOutputTokens: event.totalOutputTokens ?? 0,
+                    totalSteps: event.totalSteps ?? 0,
+                    totalTokens: event.totalTokens ?? 0,
+                    totalToolCalls: event.totalToolCalls ?? 0,
+                  },
+                  replyLocale,
+                );
 
                 const stats = {
                   elapsedMs: event.elapsedMs ?? getElapsedMs(),
                   totalCost: event.totalCost ?? 0,
                   totalTokens: event.totalTokens ?? 0,
                 };
-                const formatted = client?.formatMarkdown?.(msgBody) ?? msgBody;
-                const progressText = client?.formatReply?.(formatted, stats) ?? formatted;
+                // Local mode goes through the Chat SDK adapter, which only
+                // applies the platform's markdown parse_mode when the message
+                // is `{ markdown }`. Pre-converting via `formatMarkdown` (HTML
+                // for Telegram, mrkdwn for Slack, …) would land in a plain
+                // string branch and render literal `**` / `<b>`. `formatReply`
+                // only appends a plain stats line, so it composes cleanly with
+                // the markdown body.
+                const progressBody = client?.formatReply?.(msgBody, stats) ?? msgBody;
+
+                if (progressBody === lastProgressText) return;
 
                 try {
-                  progressMessage = await progressMessage.edit(progressText);
+                  progressMessage = await progressMessage.edit({ markdown: progressBody });
+                  lastProgressText = progressBody;
                 } catch (error) {
                   log('executeWithCallback[local]: failed to edit progress message: %O', error);
                 }
@@ -854,30 +1156,51 @@ export class AgentBridgeService {
             {
               handler: async (event) => {
                 clearTimeout(timeout);
+                stopGatewayTyping();
 
                 const reason = event.reason;
                 log('onComplete: reason=%s', reason);
 
                 if (reason === 'error') {
                   const errorMsg = event.errorMessage || 'Agent execution failed';
+                  log(
+                    'onComplete: agent run failed, operationId=%s, errorType=%s, errorMessage=%s',
+                    event.operationId,
+                    event.errorType,
+                    errorMsg,
+                  );
                   try {
-                    const errorText = renderError(errorMsg);
+                    const errorBody = renderAgentError(
+                      event.errorType,
+                      event.operationId,
+                      replyLocale,
+                    );
+                    // Wrap in `{ markdown }` so the Chat SDK adapter sets the
+                    // platform's markdown parse_mode (e.g. Telegram `Markdown`,
+                    // Slack `mrkdwn`) and converts the body. Plain strings are
+                    // sent without parse_mode and would render literal `**`.
                     if (progressMessage) {
-                      await progressMessage.edit(errorText);
+                      await progressMessage.edit({ markdown: errorBody });
                     } else {
-                      await thread.post(errorText);
+                      await thread.post({ markdown: errorBody });
                     }
                   } catch {
                     // ignore send failure
                   }
-                  reject(new Error(errorMsg));
+                  // Resolve (not reject) — the friendly error has already been
+                  // posted to the user. Rejecting would bubble up to the outer
+                  // try/catch in handleMention and cause a duplicate generic
+                  // "Agent Execution Failed" message on top of the friendly one.
+                  resolve({ reply: '', topicId: resolvedTopicId });
                   return;
                 }
 
                 if (reason === 'interrupted') {
                   if (progressMessage) {
                     try {
-                      await progressMessage.edit(renderStopped());
+                      await progressMessage.edit({
+                        markdown: renderStopped(undefined, replyLocale),
+                      });
                     } catch {
                       // ignore edit failure
                     }
@@ -898,21 +1221,26 @@ export class AgentBridgeService {
                       totalCost: event.cost ?? 0,
                       totalTokens: event.totalTokens ?? 0,
                     };
-                    const formattedBody = client?.formatMarkdown?.(replyBody) ?? replyBody;
-                    const finalText =
-                      client?.formatReply?.(formattedBody, replyStats) ?? formattedBody;
+                    // See progress-handler note above: keep the body as
+                    // markdown and let the Chat SDK adapter render it with the
+                    // platform's parse_mode. `formatReply` only appends a
+                    // plain-text stats line.
+                    const finalText = client?.formatReply?.(replyBody, replyStats) ?? replyBody;
 
                     const chunks = splitMessage(finalText, charLimit);
 
                     try {
                       if (progressMessage) {
-                        await progressMessage.edit(chunks[0]);
+                        if (chunks[0] !== lastProgressText) {
+                          await progressMessage.edit({ markdown: chunks[0] });
+                          lastProgressText = chunks[0];
+                        }
                         for (let i = 1; i < chunks.length; i++) {
-                          await thread.post(chunks[i]);
+                          await thread.post({ markdown: chunks[i] });
                         }
                       } else {
                         for (const chunk of chunks) {
-                          await thread.post(chunk);
+                          await thread.post({ markdown: chunk });
                         }
                       }
                     } catch (error) {
@@ -982,11 +1310,17 @@ export class AgentBridgeService {
           if (!result.success) {
             clearTimeout(timeout);
 
+            log(
+              'executeWithCallback[local]: startup failed, operationId=%s, error=%s',
+              result.operationId,
+              result.error,
+            );
+
             if (progressMessage) {
               try {
-                await progressMessage.edit(
-                  renderError(result.error || 'Agent operation failed to start'),
-                );
+                await progressMessage.edit({
+                  markdown: renderError(result.operationId, replyLocale),
+                });
               } catch (error) {
                 log('executeWithCallback[local]: failed to edit startup error: %O', error);
               }
@@ -1024,7 +1358,9 @@ export class AgentBridgeService {
           if (isAbortError(error)) {
             if (progressMessage) {
               try {
-                await progressMessage.edit(renderStopped(error.message));
+                await progressMessage.edit({
+                  markdown: renderStopped(error.message, replyLocale),
+                });
               } catch (editError) {
                 log('executeWithCallback[local]: failed to edit stopped message: %O', editError);
               }
@@ -1034,9 +1370,29 @@ export class AgentBridgeService {
             return;
           }
 
+          log('executeWithCallback[local]: startup error: %s', extractErrorMessage(error));
+
+          // Stale topic_id FK violation: propagate so handleSubscribedMessage can
+          // clear thread state and retry as a fresh mention. Queue mode does the
+          // same bailout in executeWithHooksQueueMode.
+          const errMsg = error instanceof Error ? error.message : String(error);
+          if (errMsg.includes('Failed query') && errMsg.includes('topic_id')) {
+            stopGatewayTyping();
+            reject(error);
+            return;
+          }
+
+          // If execAgent rejected after the operation was registered (e.g. an
+          // error inside the resolved-then path), the operationId may already
+          // have been stashed in activeOperations — surface it so the failure
+          // is traceable instead of opaque.
+          const fallbackOperationId = AgentBridgeService.activeOperations.get(thread.id);
+
           if (progressMessage) {
             try {
-              await progressMessage.edit(renderError(extractErrorMessage(error)));
+              await progressMessage.edit({
+                markdown: renderError(fallbackOperationId, replyLocale),
+              });
             } catch (editError) {
               log('executeWithCallback[local]: failed to edit startup error: %O', editError);
             }
@@ -1179,20 +1535,5 @@ export class AgentBridgeService {
 
     this.timezoneLoaded = true;
     return this.timezone;
-  }
-
-  /**
-   * Remove the received reaction from a user message (fire-and-forget).
-   */
-  private async removeReceivedReaction(
-    thread: Thread<ThreadState>,
-    message: Message,
-    client?: PlatformClient,
-  ): Promise<void> {
-    const reactionThreadId = client?.resolveReactionThreadId?.(thread.id, message.id) ?? thread.id;
-    await safeSideEffect(
-      () => thread.adapter.removeReaction(reactionThreadId, message.id, RECEIVED_EMOJI),
-      'remove eyes',
-    );
   }
 }

@@ -1,13 +1,17 @@
-import type { ConversationContext } from '@lobechat/types';
-
 import type {
   AgentStreamEvent,
   StepCompleteData,
   StreamChunkData,
   StreamStartData,
-} from '@/libs/agent-stream';
+  ToolExecuteData,
+} from '@lobechat/agent-gateway-client';
+import type { ChatMessageError, ConversationContext } from '@lobechat/types';
+import { AgentRuntimeErrorType } from '@lobechat/types';
+
 import { messageService } from '@/services/message';
+import { emitClientAgentSignalSourceEvent } from '@/store/chat/slices/aiChat/actions/agentSignalBridge';
 import type { ChatStore } from '@/store/chat/store';
+import { notifyDesktopHumanApprovalRequired } from '@/store/chat/utils/desktopNotification';
 
 /**
  * Fetch messages from DB and replace them in the chat store's dbMessagesMap.
@@ -17,6 +21,50 @@ import type { ChatStore } from '@/store/chat/store';
 const fetchAndReplaceMessages = async (get: () => ChatStore, context: ConversationContext) => {
   const messages = await messageService.getMessages(context);
   get().replaceMessages(messages, { context });
+  return messages;
+};
+
+type GatewayMessageLike = { id: string; role?: string };
+type HeteroStreamStartData = StreamStartData & { newStep?: boolean };
+
+const findNextAssistantMessageId = (
+  messages: GatewayMessageLike[] | undefined,
+  currentAssistantMessageId: string,
+) => {
+  if (!messages?.length) return;
+
+  const currentIndex = messages.findIndex((message) => message.id === currentAssistantMessageId);
+  if (currentIndex === -1) return;
+
+  for (let index = currentIndex + 1; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role === 'assistant') {
+      return message.id;
+    }
+  }
+};
+
+const toChatMessageError = (data: unknown): ChatMessageError => {
+  if (typeof data === 'object' && data && 'type' in data && typeof data.type === 'string') {
+    const error = data as ChatMessageError;
+    return {
+      ...error,
+      message: error.message || error.body?.message,
+    };
+  }
+
+  const message =
+    typeof data === 'object' && data && 'message' in data && typeof data.message === 'string'
+      ? data.message
+      : typeof data === 'object' && data && 'error' in data && typeof data.error === 'string'
+        ? data.error
+        : 'Unknown error';
+
+  return {
+    body: { message },
+    message,
+    type: AgentRuntimeErrorType.AgentRuntimeError,
+  };
 };
 
 /**
@@ -37,16 +85,24 @@ export const createGatewayEventHandler = (
   params: {
     assistantMessageId: string;
     context: ConversationContext;
+    /**
+     * Server-side operation id — used to look up the `AgentStreamClient` in
+     * `gatewayConnections` so we can `sendToolResult` back over the same WS.
+     * Defaults to `operationId` when the caller does not distinguish the two.
+     */
+    gatewayOperationId?: string;
     operationId: string;
   },
 ) => {
   const { context, operationId } = params;
+  const gatewayOperationId = params.gatewayOperationId ?? operationId;
 
   // Dispatch context — ensures internal_dispatchMessage resolves the correct messageMapKey
   const dispatchContext = { operationId };
 
   // Mutable — switches to new assistant message ID on each stream_start
   let currentAssistantMessageId = params.assistantMessageId;
+  let terminalState: 'completed' | 'error' | undefined;
 
   // Accumulated content from stream chunks (reset on each stream_start)
   let accumulatedContent = '';
@@ -60,10 +116,16 @@ export const createGatewayEventHandler = (
   };
 
   return (event: AgentStreamEvent) => {
+    if (terminalState) return;
+
+    if (event.type === 'agent_runtime_end' || event.type === 'error') {
+      terminalState = event.type === 'error' ? 'error' : 'completed';
+    }
+
     switch (event.type) {
       case 'stream_start': {
         enqueue(async () => {
-          const data = event.data as StreamStartData | undefined;
+          const data = event.data as HeteroStreamStartData | undefined;
 
           const newAssistantMessageId = data?.assistantMessage?.id;
 
@@ -78,8 +140,40 @@ export const createGatewayEventHandler = (
           accumulatedContent = '';
           accumulatedReasoning = '';
 
-          // Fetch from DB so the new message exists in dbMessagesMap before chunks arrive
-          await fetchAndReplaceMessages(get, context).catch(console.error);
+          // Heterogeneous CLI adapters emit `stream_start { newStep: true }`
+          // without a server-side assistant id. Pull the freshly created step
+          // assistant from DB so subsequent live chunks update the RIGHT row
+          // instead of appending onto the previous step's assistant.
+          const messages = await fetchAndReplaceMessages(get, context).catch((error) => {
+            console.error(error);
+            return undefined;
+          });
+
+          if (!newAssistantMessageId && data?.newStep) {
+            const resolvedAssistantMessageId = findNextAssistantMessageId(
+              messages as GatewayMessageLike[] | undefined,
+              currentAssistantMessageId,
+            );
+
+            if (resolvedAssistantMessageId) {
+              currentAssistantMessageId = resolvedAssistantMessageId;
+              get().associateMessageWithOperation(currentAssistantMessageId, operationId);
+            }
+          }
+
+          void emitClientAgentSignalSourceEvent({
+            payload: {
+              agentId: context.agentId,
+              ...(currentAssistantMessageId
+                ? { assistantMessageId: currentAssistantMessageId }
+                : {}),
+              operationId,
+              stepIndex: event.stepIndex,
+              topicId: context.topicId ?? undefined,
+            },
+            sourceId: `${operationId}:gateway:start:${event.stepIndex}`,
+            sourceType: 'client.gateway.stream_start',
+          });
         });
         break;
       }
@@ -128,6 +222,15 @@ export const createGatewayEventHandler = (
               currentAssistantMessageId,
               data.toolsCalling.map(() => true),
             );
+
+            // If the server attached a `toolMessageIds` map, it has persisted
+            // pending tool messages (human approval path). Fetch the latest
+            // messages so ApprovalActions can read them by id instead of
+            // waiting for `agent_runtime_end` (which won't fire while paused
+            // in `waiting_for_human`).
+            if ((data as any).toolMessageIds) {
+              fetchAndReplaceMessages(get, context).catch(console.error);
+            }
           }
         });
         break;
@@ -149,6 +252,35 @@ export const createGatewayEventHandler = (
         break;
       }
 
+      case 'step_start': {
+        const data = event.data as {
+          pendingToolsCalling?: unknown[];
+          phase?: string;
+          requiresApproval?: boolean;
+        };
+
+        if (data?.phase === 'human_approval' && data.requiresApproval && data.pendingToolsCalling) {
+          void notifyDesktopHumanApprovalRequired(get, context);
+        }
+
+        break;
+      }
+
+      case 'tool_execute': {
+        // Fire-and-forget: the client-side tool may take a long time, and we
+        // must keep processing other events (stream_chunk, tool_end, etc.) on
+        // the same WebSocket. `internal_executeClientTool` guarantees it never
+        // throws and always sends exactly one `tool_result` back.
+        //
+        // Use `gatewayOperationId` (server-side id, the key under
+        // `gatewayConnections`) so the action can look up the WS to reply on
+        // — NOT the local `operationId` used for `dispatchContext`.
+        const data = event.data as ToolExecuteData | undefined;
+        if (!data) break;
+        void get().internal_executeClientTool(data, { operationId: gatewayOperationId });
+        break;
+      }
+
       case 'tool_end': {
         enqueue(async () => {
           await fetchAndReplaceMessages(get, context).catch(console.error);
@@ -162,6 +294,16 @@ export const createGatewayEventHandler = (
         // Refresh on execution_complete to ensure final step state is consistent
         if (data?.phase === 'execution_complete') {
           enqueue(async () => {
+            void emitClientAgentSignalSourceEvent({
+              payload: {
+                agentId: context.agentId,
+                operationId,
+                stepIndex: event.stepIndex,
+                topicId: context.topicId ?? undefined,
+              },
+              sourceId: `${operationId}:gateway:step_complete:${event.stepIndex}`,
+              sourceType: 'client.gateway.step_complete',
+            });
             await fetchAndReplaceMessages(get, context).catch(console.error);
           });
         }
@@ -170,8 +312,26 @@ export const createGatewayEventHandler = (
 
       case 'agent_runtime_end': {
         enqueue(async () => {
+          void emitClientAgentSignalSourceEvent({
+            payload: {
+              agentId: context.agentId,
+              ...(currentAssistantMessageId
+                ? { assistantMessageId: currentAssistantMessageId }
+                : {}),
+              operationId,
+              topicId: context.topicId ?? undefined,
+            },
+            sourceId: `${operationId}:gateway:runtime_end`,
+            sourceType: 'client.gateway.runtime_end',
+          });
           get().internal_toggleToolCallingStreaming(currentAssistantMessageId, undefined);
           get().completeOperation(operationId);
+
+          const completedOp = get().operations[operationId];
+          if (completedOp?.context.agentId) {
+            get().markUnreadCompleted(completedOp.context.agentId, completedOp.context.topicId);
+          }
+
           await fetchAndReplaceMessages(get, context).catch(console.error);
         });
         break;
@@ -179,14 +339,38 @@ export const createGatewayEventHandler = (
 
       case 'error': {
         enqueue(async () => {
-          const errorMsg = event.data?.message || event.data?.error || 'Unknown error';
+          const messageError = toChatMessageError(event.data);
+          const errorMessage = messageError.message;
+
+          void emitClientAgentSignalSourceEvent({
+            payload: {
+              agentId: context.agentId,
+              errorMessage,
+              operationId,
+              topicId: context.topicId ?? undefined,
+            },
+            sourceId: `${operationId}:gateway:error`,
+            sourceType: 'client.gateway.error',
+          });
 
           get().internal_toggleToolCallingStreaming(currentAssistantMessageId, undefined);
           get().completeOperation(operationId);
 
-          // Fetch from DB first — the server may have persisted a richer error
-          // detail into the message already.
-          await fetchAndReplaceMessages(get, context).catch(console.error);
+          const updateResult = await messageService
+            .updateMessageError(currentAssistantMessageId, messageError, {
+              agentId: context.agentId,
+              groupId: context.groupId,
+              threadId: context.threadId,
+              topicId: context.topicId,
+            })
+            .catch(console.error);
+
+          if (updateResult?.success && updateResult.messages) {
+            get().replaceMessages(updateResult.messages, { context });
+          } else {
+            // Fallback when the mutation response doesn't include messages.
+            await fetchAndReplaceMessages(get, context).catch(console.error);
+          }
 
           // Then overlay the inline error. This ensures the UI always shows the
           // error even if the server hasn't persisted it into the message yet
@@ -196,7 +380,7 @@ export const createGatewayEventHandler = (
               id: currentAssistantMessageId,
               type: 'updateMessage',
               value: {
-                error: { body: { message: errorMsg }, type: 'AgentRuntimeError' },
+                error: messageError,
               },
             },
             dispatchContext,

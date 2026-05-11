@@ -44,6 +44,22 @@ export interface ServerCreateAgentToolsEngineParams {
     /** Plugin IDs enabled for this agent */
     plugins?: string[];
   };
+  /**
+   * Whether device tools (local-system / remote-device) are allowed this turn.
+   * Computed by `resolveDeviceAccessPolicy` from the caller identity:
+   * first-party UI and bot-owner senders pass; external bot senders and
+   * unconfigured bot owners do not. The engine treats this as the FINAL
+   * answer — never re-derive from `isBotConversation` or `botContext`.
+   * Defaults to `false` (fail-closed) when the caller forgets to plumb it.
+   */
+  canUseDevice?: boolean;
+  /**
+   * Runtime of the client initiating this request. When `'desktop'`, the
+   * caller itself is an Electron client connected via the Agent Gateway WS,
+   * so tools with `executor: 'client'` (e.g. local-system, stdio MCP) can be
+   * dispatched back to it via `tool_execute` — no remote-device proxy needed.
+   */
+  clientRuntime?: 'desktop' | 'web';
   /** Device gateway context for remote tool calling */
   deviceContext?: {
     /** When true, a device has been auto-activated — Remote Device tool is unnecessary */
@@ -52,6 +68,8 @@ export interface ServerCreateAgentToolsEngineParams {
     deviceOnline?: boolean;
     gatewayConfigured: boolean;
   };
+  /** Whether to suppress the local-system builtin while preserving other tools. */
+  disableLocalSystem?: boolean;
   /** Whether the user's global memory setting is enabled */
   globalMemoryEnabled?: boolean;
   /** Whether agent has agent documents */
