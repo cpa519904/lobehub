@@ -1,3 +1,5 @@
+import type { UIChatMessage } from '@lobechat/types';
+import { extractMessageContent } from '@lobechat/utils';
 import { estimateTokenCount } from 'tokenx';
 
 /**
@@ -18,6 +20,7 @@ export const DEFAULT_THRESHOLD_RATIO = 0.5;
 
 /**
  * Message interface for token counting
+ * Accepts both standard messages and virtual message types (UIChatMessage)
  */
 export interface TokenCountMessage {
   content?: string | unknown;
@@ -46,7 +49,7 @@ export function estimateTokens(content: string | unknown): number {
 /**
  * Calculate total token count for a list of messages
  * - Assistant messages: Use metadata.usage.totalOutputTokens if available (exact value)
- * - User/System messages: Use tokenx estimation
+ * - All messages: Use extractMessageContent to handle virtual message types
  *
  * @param messages - List of messages to count tokens for
  * @returns Total token count
@@ -61,8 +64,9 @@ export function calculateMessageTokens(messages: TokenCountMessage[]): number {
       }
     }
 
-    // For user/system messages or assistant messages without usage data, estimate tokens
-    return total + estimateTokens(msg.content);
+    // Extract content from virtual message types
+    const content = extractMessageContent(msg as UIChatMessage);
+    return total + estimateTokens(content);
   }, 0);
 }
 

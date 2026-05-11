@@ -205,4 +205,204 @@ describe('tokenCounter', () => {
       expect(result.currentTokenCount).toBe(0);
     });
   });
+
+  describe('calculateMessageTokens with virtual messages', () => {
+    it('should extract content from assistantGroup messages', () => {
+      const messages = [
+        {
+          role: 'assistantGroup',
+          content: '',
+          children: [
+            { id: '1', content: 'First response' },
+            { id: '2', content: 'Second response' },
+          ],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+      // Should count both children contents
+      expect(tokens).toBeGreaterThan(estimateTokens('First response'));
+    });
+
+    it('should include tool arguments and results in assistantGroup', () => {
+      const messages = [
+        {
+          role: 'assistantGroup',
+          content: '',
+          children: [
+            {
+              id: '1',
+              content: 'Response',
+              tools: [{ arguments: '{"city":"SF"}', result: { content: 'Weather data' } }],
+            },
+          ],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from supervisor messages', () => {
+      const messages = [
+        {
+          role: 'supervisor',
+          content: '',
+          children: [{ id: '1', content: 'Supervisor response' }],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from tasks messages recursively', () => {
+      const messages = [
+        {
+          role: 'tasks',
+          content: '',
+          tasks: [
+            { id: '1', role: 'task', content: 'Task 1' },
+            { id: '2', role: 'task', content: 'Task 2' },
+          ],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from groupTasks messages', () => {
+      const messages = [
+        {
+          role: 'groupTasks',
+          content: '',
+          tasks: [{ id: '1', role: 'task', content: 'Task A' }],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from agentCouncil messages', () => {
+      const messages = [
+        {
+          role: 'agentCouncil',
+          content: '',
+          members: [
+            { id: '1', role: 'assistant', content: 'Agent A' },
+            { id: '2', role: 'assistant', content: 'Agent B' },
+          ],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should handle nested assistantGroup in agentCouncil', () => {
+      const messages = [
+        {
+          role: 'agentCouncil',
+          content: '',
+          members: [
+            {
+              id: '1',
+              role: 'assistantGroup',
+              content: '',
+              children: [{ id: '2', content: 'Nested content' }],
+            },
+          ],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from compare messages', () => {
+      const messages = [
+        {
+          role: 'compare',
+          content: '',
+          columns: [
+            [{ id: '1', role: 'assistant', content: 'Column A' }],
+            [{ id: '2', role: 'assistant', content: 'Column B' }],
+          ],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from compareGroup messages', () => {
+      const messages = [
+        {
+          role: 'compareGroup',
+          content: '',
+          columns: [[{ id: '1', role: 'assistant', content: 'Response A' }]],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should extract content from compressedGroup messages', () => {
+      const messages = [
+        {
+          role: 'compressedGroup',
+          content: 'Summary text',
+          compressedMessages: [{ id: '1', role: 'user', content: 'Question' }],
+          pinnedMessages: [{ id: '2', content: 'Important message' }],
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(0);
+    });
+
+    it('should include reasoning content in standard messages', () => {
+      const messages = [
+        {
+          role: 'assistant',
+          content: 'Response',
+          reasoning: { content: 'Thinking...' },
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(estimateTokens('Response'));
+    });
+
+    it('should include RAG query content in standard messages', () => {
+      const messages = [
+        {
+          role: 'user',
+          content: 'Question',
+          ragQuery: 'search query',
+          ragRawQuery: 'raw search query',
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(estimateTokens('Question'));
+    });
+
+    it('should include search/grounding content in standard messages', () => {
+      const messages = [
+        {
+          role: 'assistant',
+          content: 'Response',
+          search: {
+            searchQueries: ['query1', 'query2'],
+            citations: [{ title: 'Source A' }, { title: 'Source B' }],
+          },
+        },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBeGreaterThan(estimateTokens('Response'));
+    });
+
+    it('should return 0 for empty virtual messages', () => {
+      const messages = [
+        { role: 'assistantGroup', content: '' },
+        { role: 'tasks', content: '' },
+        { role: 'agentCouncil', content: '' },
+      ];
+      const tokens = calculateMessageTokens(messages);
+      expect(tokens).toBe(0);
+    });
+  });
 });

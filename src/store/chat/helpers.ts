@@ -1,6 +1,9 @@
 import { type OpenAIChatMessage, type UIChatMessage } from '@lobechat/types';
+import { extractMessageContent } from '@lobechat/utils';
 
 import { encodeAsync } from '@/utils/tokenizer';
+
+export { extractMessageContent };
 
 export const getMessagesTokenCount = async (messages: OpenAIChatMessage[]) =>
   encodeAsync(messages.map((m) => m.content).join(''));
@@ -48,6 +51,7 @@ const getSlicedMessages = (
 };
 
 export const chatHelpers = {
+  extractMessageContent,
   getMessageById,
   getMessagesTokenCount,
   getSlicedMessages,
